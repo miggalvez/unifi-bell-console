@@ -8,7 +8,7 @@
  * This is NOT a fire alarm. That is certified life-safety equipment with its
  * own supervision and power. This is for announcements where repetition helps.
  */
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db, schema } from "@/lib/db/client";
 import { getSettingNumber, getSystemState, updateSystemState } from "@/lib/state";
 import { writeAudit } from "@/lib/audit";
@@ -20,11 +20,12 @@ import {
   audioPathForCue,
   audioPathsForCue,
   describeBridged,
+  handoffToEmergency,
   describeDirect,
   describeShortfall,
   directHostsFor,
 } from "@/lib/scheduler/executor";
-import { alertKey, emergencyPending, onceActive, reportStreamTrouble } from "@/lib/scheduler/priority";
+import { alertKey, onceActive, reportStreamTrouble } from "@/lib/scheduler/priority";
 import { env } from "@/env";
 import { localDateTimeParts } from "@/lib/scheduler/time";
 import { resolveTargetMacs } from "@/lib/zones";
@@ -239,7 +240,7 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
   const key = alertKey(state);
   streamingKey = key;
   const release = () => {
-    if (alertStream === task && !onceActive()) releaseSpeaker(TALKBACK_RECOVERY_MS);
+    if (!env.rtcPriority || (alertStream === task && !onceActive())) releaseSpeaker(TALKBACK_RECOVERY_MS);
   };
   const task: Promise<void> = (async () => {
     if (ids.length === 0) throw new Error("no target speakers known");
@@ -249,10 +250,10 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
       files: paths,
       gapSeconds,
       until,
-      shouldStop: () => !stillThisAlert() || onceActive(key),
+      shouldStop: () => !stillThisAlert() || (env.rtcPriority && onceActive(key)),
       override: true,
-      handoffPending: () => env.talkbackRtcLoops && emergencyPending() && (!stillThisAlert() || onceActive(key)),
-      onTrouble: reportStreamTrouble(run.id),
+      handoffPending: (id) => (!stillThisAlert() || onceActive(key)) && handoffToEmergency(id),
+      onTrouble: env.talkbackRtcLoops ? reportStreamTrouble(run.id) : undefined,
       directHosts: directHostsFor(ids, env.talkbackDirectLoops),
       rtc: env.talkbackRtcLoops,
     });
@@ -304,7 +305,7 @@ export async function tickAlert(
 ): Promise<"idle" | "played" | "waiting" | "expired"> {
   const s = getSystemState();
   if (s.alertCueId === null) return "idle";
-  if (onceActive(alertKey(s, now))) return "waiting";
+  if (env.rtcPriority && onceActive()) return "waiting";
 
   if ((s.alertUntil ?? 0) <= now) {
     stopAlert(null, "expired");
@@ -324,6 +325,18 @@ export async function tickAlert(
   if (isTalkback(cue.deliveryMethod)) {
     const key = alertKey(s, now);
     if (alertStream && (!env.talkbackRtcLoops || streamingKey === key)) return "waiting";
+    if (!env.rtcPriority) {
+      // Fresh start, or a worker restart / failed stream: finalize anything the
+      // previous worker left mid-flight, then stream the remainder.
+      db.update(schema.scheduledRuns)
+        .set({
+          status: "DELIVERY_UNCERTAIN",
+          executedAt: now,
+          resultMessage: "the worker restarted while this stream was playing",
+        })
+        .where(and(eq(schema.scheduledRuns.source, "EMERGENCY"), eq(schema.scheduledRuns.status, "EXECUTING")))
+        .run();
+    }
     startAlertStream(cue, s);
     return "played";
   }

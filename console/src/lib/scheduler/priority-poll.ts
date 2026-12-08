@@ -28,7 +28,7 @@ export function priorityPoll(adapter: ProtectAdapter) {
   return () => {
     if (env.talkbackRtc) acceptManualRecordings(adapter, cancelDrill);
     const key = alertKey();
-    const next = onceActive(key) ? null : key;
+    const next = onceActive() ? null : key;
     if (next && next !== previous) {
       cancelDrill();
       void tickAlert(adapter).catch(err => console.error("[worker] priority alert", err));

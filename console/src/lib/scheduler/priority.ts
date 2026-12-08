@@ -10,22 +10,31 @@ export function alertKey(s = getSystemState(), now = Date.now()): string | null 
     ? `${s.alertCueId}/${s.alertStartedAt}` : null;
 }
 
-let once: { id: number; key: string | null } | null = null;
+// Identity survives the deadline until tickAlert finalizes the repeat. An
+// explicit Stop clears the row, and a replacement gets a different identity.
+function alertIdentity(s = getSystemState()) {
+  return s.alertCueId === null ? null : `${s.alertCueId}/${s.alertStartedAt}`;
+}
+
+let once: { id: number; key: string | null; targets: Set<string> } | null = null;
 let revision = 0;
 
-export function beginOnce(id: number) {
-  once = { id, key: alertKey() };
+export function beginOnce(id: number, targets: string[]) {
+  once = { id, key: alertIdentity(), targets: new Set(targets) };
   revision++;
 }
 export function endOnce(id: number) {
   if (once?.id === id) once = null;
 }
-export function onceActive(key = alertKey()) {
-  return once !== null && once.key === key;
+export function onceActive(key?: string | null) {
+  return once !== null && once.key === (key === undefined ? alertIdentity() : key);
+}
+export function incomingOnce(currentId?: number) {
+  return once && once.id !== currentId && onceActive() ? once.targets : null;
 }
 export function emergencyPending() {
-  const key = alertKey();
-  return key !== null || onceActive(key);
+  const state = getSystemState();
+  return alertKey(state) !== null || onceActive(alertIdentity(state));
 }
 export function deliveryInterrupted(id: number, emergency: boolean) {
   const initial = revision;

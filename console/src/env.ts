@@ -86,6 +86,9 @@ export const env = {
   get talkbackRtcLoops() {
     return process.env.PROTECT_TALKBACK_RTC_LOOPS === "true";
   },
+  get rtcPriority(): boolean {
+    return this.talkbackRtc || this.talkbackRtcLoops;
+  },
   /**
    * Ring ordinary bells from the copy of the sound each speaker keeps in its
    * own storage, instead of streaming it. Opt-in, and only used while Protect

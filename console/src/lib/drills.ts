@@ -39,6 +39,7 @@ import {
   executeClaimedRun,
   audioPathsForCue,
   describeBridged,
+  handoffToEmergency,
   describeDirect,
   describeShortfall,
   directHostsFor,
@@ -516,9 +517,9 @@ function startPhaseStream(
       files: [...tagPaths, ...soundPaths],
       gapSeconds: 0,
       until: endsAt,
-      shouldStop: () => !stillThisPhase() || emergencyPending(),
-      handoffPending: () => env.talkbackRtcLoops && emergencyPending(),
-      onTrouble: reportStreamTrouble(run.id),
+      shouldStop: () => !stillThisPhase() || (env.rtcPriority && emergencyPending()),
+      handoffPending: (id) => handoffToEmergency(id),
+      onTrouble: env.talkbackRtcLoops ? reportStreamTrouble(run.id) : undefined,
       directHosts: directHostsFor(ids, env.talkbackDirectLoops),
       rtc: env.talkbackRtcLoops,
     });
@@ -545,14 +546,14 @@ function startPhaseStream(
       targetId: run.id,
       detail: { cue: cue.name, cycles: r.cycles, reconnects: r.reconnects, ended: r.ended },
     });
-    if (!emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
+    if (!env.rtcPriority || !emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
     if (r.ended === "until" && stillThisPhase()) {
       advancePastStep(getSystemState().drillStepIndex ?? 0, Date.now());
     }
   })()
     .catch((err: unknown) => {
       finishRun("FAILED", ((err as Error).message ?? "stream failed").slice(0, 300));
-      if (!emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
+      if (!env.rtcPriority || !emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
       if (stillThisPhase()) {
         stopDrill(
           null,

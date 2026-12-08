@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
 import { db, schema } from "@/lib/db/client";
-import { updateSystemState, setSetting } from "@/lib/state";
+import { getSystemState, updateSystemState, setSetting } from "@/lib/state";
 import { startAlert } from "@/lib/alerts";
 import {
   DEFAULT_PREAMBLE_CUE_NAME,
@@ -792,6 +792,35 @@ describe("a repeating recorded phase streams continuously", () => {
     expect(readDrillState().stepIndex).toBe(1);
 
     setSetting("drillPreambleCueId", null);
+  });
+
+  it.each(["success", "failure"])("preserves a pending emergency's claim on drill %s", async outcome => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC_LOOPS", "true");
+    try {
+      const mock = await loopMock();
+      const finish = Promise.withResolvers<unknown>();
+      let shouldStop: (() => boolean) | undefined;
+      mock.mockImplementationOnce((_ids: string[], opts: { shouldStop: () => boolean }) => {
+        shouldStop = opts.shouldStop;
+        return finish.promise;
+      });
+      setSetting("drillPreambleCueId", seedRecordedCue(`Test preamble ${outcome}`));
+      startDrill({ sequenceId: seedSequence([{ kind: "PLAY", cueId: seedRecordedCue(`Practice ${outcome}`), repeatForSeconds: 240 }]), userId });
+      expect(await tickDrill(fakeAdapter())).toBe("played");
+      await vi.waitFor(() => expect(shouldStop).toBeDefined());
+      expect(shouldStop!()).toBe(false);
+      startAlert({ cueId: alertCueId, userId });
+      const emergencyClaim = Date.now() + 60_000;
+      updateSystemState({ speakerBusyUntil: emergencyClaim });
+      expect(shouldStop!()).toBe(true);
+      if (outcome === "failure") finish.reject(new Error("simulated disconnect"));
+      else finish.resolve({ cycles: 1, frames: 10, reconnects: 0, ended: "stopped", missed: [], direct: 0, bridged: 1 });
+      await drillStreamSettled();
+      expect(getSystemState().speakerBusyUntil).toBe(emergencyClaim);
+    } finally {
+      vi.unstubAllEnvs();
+      setSetting("drillPreambleCueId", null);
+    }
   });
 
   it("Stop drill flips the stream's stop predicate within a frame", async () => {

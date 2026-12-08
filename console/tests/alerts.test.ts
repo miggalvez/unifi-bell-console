@@ -319,6 +319,52 @@ describe("a recorded alert streams continuously", () => {
     stopAlert(userId);
   });
 
+  it("a paused alert finishing its stream leaves the Play once claim intact", async () => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+    const { beginOnce, endOnce } = await import("@/lib/scheduler/priority");
+    const finish = Promise.withResolvers<unknown>();
+    (await loopMock()).mockImplementationOnce(() => finish.promise);
+    try {
+      startAlert({ cueId: seedRecordedAlertCue("Paused repeat"), userId });
+      await tickAlert(fakeAdapter());
+      beginOnce(57, []);
+      const claim = Date.now() + 55_000;
+      updateSystemState({ speakerBusyUntil: claim });
+      finish.resolve({ cycles: 1, frames: 8, reconnects: 0, ended: "stopped", missed: [], direct: 0 });
+      await alertStreamSettled();
+      expect(getSystemState().speakerBusyUntil).toBe(claim);
+    } finally {
+      endOnce(57);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("finishing an older stream cannot release the replacement alert's claim", async () => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC_LOOPS", "true");
+    const mock = await loopMock();
+    const first = Promise.withResolvers<unknown>();
+    const second = Promise.withResolvers<unknown>();
+    const result = { cycles: 1, frames: 8, reconnects: 0, ended: "stopped", missed: [], direct: 0, bridged: 1 };
+    mock.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    try {
+      startAlert({ cueId: seedRecordedAlertCue("First"), userId });
+      await tickAlert(fakeAdapter());
+      const oldTask = alertStreamSettled();
+      startAlert({ cueId: seedRecordedAlertCue("Second"), userId });
+      await tickAlert(fakeAdapter());
+      const claim = getSystemState().speakerBusyUntil;
+      expect(claim!).toBeGreaterThan(Date.now() + 60_000);
+      first.resolve(result);
+      await oldTask;
+      expect(getSystemState().speakerBusyUntil).toBe(claim);
+    } finally {
+      first.resolve(result);
+      second.resolve(result);
+      await alertStreamSettled();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("Stop alert silences the stream within a frame", async () => {
     const mock = await loopMock();
     mock.mockClear();

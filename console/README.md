@@ -39,10 +39,16 @@ Playback goes through UniFi Protect three ways:
   repeating recorded alerts and drills. Both default to off. Use data channels
   only. A media track previously stalled Core until its watchdog restarted it.
 
-  The worker owns the open channels. A recorded emergency can switch the
-  source on overlapping WebRTC targets without reconnecting or sending a
-  second opening burst. New targets need setup. Stored sounds, native speech,
-  webhooks and relay sessions have no transferable WebRTC channel.
+  With both WebRTC switches off, bells use the established stored, relay or
+  direct playback paths and their usual retry and speaker-release timing.
+  With WebRTC enabled, the worker coordinates recorded emergencies. A switch
+  between already-playing rooms continues on their buffered clock. When a
+  replacement also targets new rooms, it waits for their initial connection
+  attempts and starts the ready rooms together once their startup waits have
+  elapsed. This can pause the previously playing rooms during a zone change.
+  The worker keeps a channel for a successor only if it can use WebRTC in
+  that room. Play once can finish when the repeat's time limit expires.
+  Explicitly stopping or replacing that repeat interrupts the one-time recording.
 
   The sender waits one second on a fresh channel, sends about 400 ms ahead
   and allows 950 ms for the ending to drain. Queued sound can still be heard

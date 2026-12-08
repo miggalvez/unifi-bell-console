@@ -1,8 +1,7 @@
 import type { PrivateSession } from "./private";
 import { RtcBridge, type BridgeChannel } from "./rtc-bridge";
 
-export const FRAME_MS = 1024 / 24000 * 1000;
-export const LEAD_MS = 400;
+import { FRAME_MS, LEAD_MS } from "./talkback-relay";
 export const BRIDGE_ARM_MS = 1_000;
 export const BRIDGE_TAIL_MS = 950;
 
@@ -73,16 +72,19 @@ export class RtcDelivery {
 
   // Encode before taking the channel. On the normal path the last old frame
   // is followed by the first new frame on the very same clock.
-  activate() {
-    if (!this.overrideTargets || this.superseded) return;
+  activate(): boolean {
+    if (!this.overrideTargets || this.superseded) return false;
+    let transferred = false;
     this.switching = true;
     this.epoch = ++generation;
     for (const slot of live.values()) {
       if (this.overrideTargets.includes(slot.id) && slot.channel.isOpen()) {
         clearTimeout(slot.timer);
         slot.owner = this.token;
+        transferred = true;
       } else dispose(slot);
     }
+    return transferred;
   }
 
   get superseded() {

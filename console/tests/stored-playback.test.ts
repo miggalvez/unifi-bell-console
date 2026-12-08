@@ -4,10 +4,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { db, schema } from "@/lib/db/client";
+import { db, schema, sqlite } from "@/lib/db/client";
 import type { ProtectAdapter } from "@/lib/protect/adapter";
 import type { PrivateSpeaker, RingtoneFile } from "@/lib/protect/private";
-import { streamToSpeakers } from "@/lib/protect/talkback";
+import { streamToSpeakers, TalkbackError } from "@/lib/protect/talkback";
 import { executeClaimedRun, triggerManualRun } from "@/lib/scheduler/executor";
 import { TALKBACK_RECOVERY_MS } from "@/lib/speaker-lock";
 import { getSystemState, setSetting, updateSystemState } from "@/lib/state";
@@ -20,7 +20,7 @@ import {
   syncStoredCopies,
   type StoredCopy,
 } from "@/lib/stored-playback";
-import { fakeProtectAdapter, heardEverywhere, insertClaimedRun, seedEvent, seedPlan, seedSpeaker, seedUser } from "./helpers";
+import { fakeProtectAdapter, heardEverywhere, insertClaimedRun, seedEvent, seedPlan, seedSpeaker, seedTtsCue, seedUser } from "./helpers";
 
 // Never the real streamer: these tests are about when the stream is used.
 vi.mock("@/lib/protect/talkback", async (importOriginal) => {
@@ -159,6 +159,84 @@ async function throughTheRetryWait<T>(start: () => Promise<T>, clock = false): P
   while (!done) await vi.advanceTimersByTimeAsync(500);
   return p;
 }
+
+describe("a claimed bell when emergency priority changes", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const repeatId = seedTtsCue("Emergency");
+  function activateRepeat() {
+    updateSystemState({ alertCueId: repeatId, alertStartedAt: Date.now(), alertUntil: Date.now() + 60_000 });
+  }
+  function storedAdapter() {
+    return adapterFor({
+      listPrivateSpeakers: vi.fn().mockResolvedValue([inProtect(hall), inProtect(office)]),
+      playStoredAudio: vi.fn().mockResolvedValue(YES),
+    });
+  }
+
+  it.each([false, true])("checks priority before planning a stored bell only with RTC enabled (%s)", async enabled => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC", String(enabled));
+    vi.stubEnv("PROTECT_TALKBACK_RTC_LOOPS", "false");
+    const adapter = storedAdapter();
+    activateRepeat();
+    const result = await executeClaimedRun(adapter, bellRun());
+    expect(result.status).toBe(enabled ? "FAILED" : "SUCCESS");
+    expect(adapter.listPrivateSpeakers).toHaveBeenCalledTimes(enabled ? 0 : 1);
+    expect(adapter.playStoredAudio).toHaveBeenCalledTimes(enabled ? 0 : 2);
+  });
+
+  it("stands down if an alert begins while checking stored copies", async () => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+    const adapter = storedAdapter();
+    vi.mocked(adapter.listPrivateSpeakers).mockImplementationOnce(async () => {
+      activateRepeat();
+      return [inProtect(hall), inProtect(office)];
+    });
+    expect(await executeClaimedRun(adapter, bellRun())).toMatchObject({ status: "FAILED", message: "stood down for an emergency" });
+    expect(adapter.playStoredAudio).not.toHaveBeenCalled();
+    expect(streamMock).not.toHaveBeenCalled();
+  });
+
+  it("abandons a retry and preserves the new emergency's speaker claim", async () => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+    vi.stubEnv("PROTECT_STORED_PLAYBACK", "false");
+    const emergencyClaim = Date.now() + 120_000;
+    streamMock.mockImplementationOnce(async () => {
+      activateRepeat();
+      updateSystemState({ speakerBusyUntil: emergencyClaim });
+      throw new TalkbackError("speaker busy", false, { retryable: true });
+    });
+    const result = await throughTheRetryWait(() => executeClaimedRun(adapterFor(), bellRun()));
+    expect(result).toMatchObject({ status: "FAILED", message: "superseded before playback" });
+    expect(streamMock).toHaveBeenCalledTimes(1);
+    expect(getSystemState().speakerBusyUntil).toBe(emergencyClaim);
+  });
+
+  it("observes an emergency during streamed playback and records the partial delivery", async () => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+    vi.stubEnv("PROTECT_STORED_PLAYBACK", "false");
+    streamMock.mockImplementationOnce(async (ids, opts) => {
+      expect(opts.shouldStop?.()).toBe(false);
+      activateRepeat();
+      expect(opts.shouldStop?.()).toBe(true);
+      return { ...heardEverywhere(ids, 10), frames: 100, interrupted: true };
+    });
+    expect(await executeClaimedRun(adapterFor(), bellRun())).toMatchObject({ status: "PARTIAL" });
+  });
+
+  it("clears Play once after a database error so the next scheduled bell rings", async () => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+    const adapter = storedAdapter();
+    sqlite.exec("CREATE TEMP TRIGGER fail_claim BEFORE UPDATE OF speaker_busy_until ON system_state BEGIN SELECT RAISE(ABORT, 'test claim failed'); END");
+    try {
+      await expect(executeClaimedRun(adapter, bellRun({ source: "EMERGENCY" }))).rejects.toThrow();
+    } finally {
+      sqlite.exec("DROP TRIGGER fail_claim");
+    }
+    expect((await executeClaimedRun(adapter, bellRun())).status).toBe("SUCCESS");
+    expect(adapter.playStoredAudio).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("an ordinary bell rung from the speakers' own storage", () => {
   it("is streamed exactly as before while the switch is off", async () => {

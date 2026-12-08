@@ -58,8 +58,8 @@ async function main(): Promise<void> {
   const m = materialize();
   log(`materialized schedule through ${m.horizonEnd} (${m.inserted} runs)`);
 
-  recoverWorkerRecordings(startedAt);
-  if (env.talkbackRtc || env.talkbackRtcLoops) {
+  if (env.rtcPriority) {
+    recoverWorkerRecordings(startedAt);
     const poll = priorityPoll(realAdapter);
     setInterval(() => {
       try { poll(); } catch (err) { console.error("[worker] priority playback", err); }

@@ -82,11 +82,11 @@ vi.mock("@/lib/protect/rtc-bridge", () => ({
 }));
 
 const { db, schema } = await import("@/lib/db/client");
-const { startAlert, stopAlert, alertStreamSettled } = await import("@/lib/alerts");
+const { startAlert, stopAlert, tickAlert, alertStreamSettled } = await import("@/lib/alerts");
 const { updateSystemState, getSystemState } = await import("@/lib/state");
-const { triggerManualRun } = await import("@/lib/scheduler/executor");
-const { priorityPoll } = await import("@/lib/scheduler/priority-poll");
-const { seedSpeaker, seedUser, fakeProtectAdapter } = await import("./helpers");
+const { triggerManualRun, WORKER_PLAYING } = await import("@/lib/scheduler/executor");
+const { priorityPoll, recoverWorkerRecordings } = await import("@/lib/scheduler/priority-poll");
+const { seedSpeaker, seedUser, seedTtsCue, insertClaimedRun, fakeProtectAdapter } = await import("./helpers");
 const { streamToSpeakers, streamLoopToSpeakers, BRIDGE_ARM_MS } = await import("@/lib/protect/talkback");
 
 const userId = seedUser();
@@ -126,25 +126,37 @@ it("tries the relay for the repeatedly refused room while leaving the healthy on
   expect(sim.relayed).not.toContain("gym");
 });
 
-it("keeps the same peer and pace through a change of targets and closes it once", async () => {
+it.each(["once", "repeat"])("aligns fresh and reused rooms for a %s override", async mode => {
   const first = streamLoopToSpeakers(["a", "b"], {
     rtc: true, files: ["first"], until: Date.now() + 60_000, shouldStop: () => false,
   });
   await vi.advanceTimersByTimeAsync(3100);
-  const switchAt = Date.now();
-  const second = streamToSpeakers(["b", "c"], { rtc: true, override: true, file: "second" });
-  await vi.advanceTimersByTimeAsync(5000);
+  const at = Date.now();
+  const options = { rtc: true, override: true, files: ["second"] };
+  const next = mode === "once" ? streamToSpeakers(["b", "c"], options) :
+    streamLoopToSpeakers(["b", "c"], { ...options, until: at + 5500, shouldStop: () => false });
+  await vi.advanceTimersByTimeAsync(8500);
   expect((await first).ended).toBe("stopped");
-  expect((await second).sent).toEqual([24, 24]);
+  expect((await next).missed).toEqual([]);
+  const times = (id: string) => sim.trace.filter(p => p.id === id && p.tag === 2).map(p => p.at);
+  expect(times("b")[0] - at).toBeGreaterThanOrEqual(BRIDGE_ARM_MS);
+  expect(times("b").length).toBeGreaterThanOrEqual(mode === "once" ? 24 : 75);
+  expect(times("b")).toEqual(times("c"));
   expect(sim.attempts).toEqual(["a", "b", "c"]);
-  const b = sim.trace.filter(x => x.id === "b");
-  const next = b.findIndex(x => x.tag === 2);
-  expect(b[next].at - switchAt).toBeLessThan(45);
-  expect(b[next].at - b[next - 1].at).toBeGreaterThan(40);
-  expect(b[next + 1].at - b[next].at).toBeGreaterThan(40);
-  expect(b.slice(next).every(x => x.tag === 2)).toBe(true);
   expect(sim.closed.sort()).toEqual(["a", "b", "c"]);
-  expect(sim.peersClosed).toBe(2);
+});
+
+it("only recovers unfinished worker recordings created before startup", () => {
+  const cutoff = Date.now();
+  const run = (overrides: Partial<typeof schema.scheduledRuns.$inferInsert>) =>
+    insertClaimedRun({ createdAt: cutoff - 1, status: "EXECUTING", ...overrides });
+  const old = [run({ resultMessage: WORKER_PLAYING }), run({ source: "EMERGENCY", cueName: "Drill (sounding continuously)" })];
+  const keep = [run({ createdAt: cutoff, resultMessage: WORKER_PLAYING }), run({ source: "EMERGENCY", cueName: "Play once" }),
+    run({ status: "SUCCESS", resultMessage: WORKER_PLAYING })];
+  recoverWorkerRecordings(cutoff);
+  const rows = db.select().from(schema.scheduledRuns).all();
+  expect(rows.filter(r => old.includes(r.id)).map(r => r.status)).toEqual(["DELIVERY_UNCERTAIN", "DELIVERY_UNCERTAIN"]);
+  expect(rows.filter(r => keep.includes(r.id)).map(r => r.status)).toEqual(["EXECUTING", "EXECUTING", "SUCCESS"]);
 });
 
 it("keeps manual playback, two successive repeating alerts and Stop on the worker's four original channels", async () => {
@@ -306,4 +318,80 @@ it("does not replay a recording whose last bytes are still queued at close", asy
   expect(await result).toMatchObject({ transmitted: true, retryable: false });
   expect(sim.attempts).toEqual(["a"]);
   expect(sim.relayed).toEqual([]);
+});
+
+it.each(["relay", "native speech"])("releases a bell channel for an incompatible %s successor", async transport => {
+  vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+  vi.stubEnv("PROTECT_TALKBACK_RTC_LOOPS", String(transport === "native speech"));
+  db.delete(schema.speakers).run();
+  seedSpeaker("A");
+  const adapter = fakeProtectAdapter();
+  const poll = priorityPoll(adapter);
+  const now = Date.now();
+  const file = db.insert(schema.audioFiles).values({ name: transport, storedName: `${transport}.mp3`, sizeBytes: 10,
+    durationMs: 3000, createdAt: now }).returning().get();
+  const cueId = transport === "native speech" ? seedTtsCue("Spoken alert") : db.insert(schema.soundCues).values({
+    name: "Relay repeat", deliveryMethod: "PROTECT_TALKBACK_AUDIO", audioFileId: file.id,
+    estimatedDurationMs: 3000, isEmergency: true, createdAt: now, updatedAt: now,
+  }).returning().get().id;
+  const manual = triggerManualRun(adapter, { source: "MANUAL", requestedBy: userId, localDate: "2026-12-08", localTime: "10:00",
+    audioFile: { name: "first", path: "first.mp3" } });
+  poll();
+  await vi.advanceTimersByTimeAsync(BRIDGE_ARM_MS + 160);
+  startAlert({ cueId, userId });
+  poll();
+  await vi.advanceTimersByTimeAsync(150);
+  expect(sim.closed).toEqual(["spk-A"]);
+  expect(sim.trace.some(p => p.tag === 7)).toBe(false);
+  expect((await manual).outcome.status).toBe("PARTIAL");
+  await vi.advanceTimersByTimeAsync(500);
+  if (transport === "relay") expect(sim.relayed.length).toBeGreaterThan(0);
+  else expect(adapter.speak).toHaveBeenCalled();
+  stopAlert(userId);
+  await vi.advanceTimersByTimeAsync(2000);
+  await alertStreamSettled();
+});
+
+it.each(["expiry", "Stop", "replacement"])("handles %s during a Play once recording", async event => {
+  vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+  db.delete(schema.speakers).run();
+  seedSpeaker("A");
+  const adapter = fakeProtectAdapter();
+  startAlert({ cueId: seedTtsCue(`Repeat before ${event}`), userId });
+  updateSystemState({ alertUntil: Date.now() + 1300 });
+  const once = triggerManualRun(adapter, { source: "EMERGENCY", requestedBy: userId, localDate: "2026-12-08", localTime: "10:00",
+    audioFile: { name: "first", path: "first.mp3" } });
+  priorityPoll(adapter)();
+  await vi.advanceTimersByTimeAsync(1150);
+  expect(await tickAlert(adapter)).toBe("waiting");
+  expect(adapter.speak).not.toHaveBeenCalled();
+  if (event === "Stop") stopAlert(userId);
+  if (event === "replacement") startAlert({ cueId: seedTtsCue("new repeat"), userId });
+  await vi.advanceTimersByTimeAsync(300);
+  if (event === "expiry") {
+    expect(await tickAlert(adapter)).toBe("waiting");
+    expect(adapter.speak).not.toHaveBeenCalled();
+  }
+  await vi.advanceTimersByTimeAsync(3500);
+  expect((await once).outcome.status).toBe(event === "expiry" ? "SUCCESS" : "PARTIAL");
+  if (event === "expiry") expect(await tickAlert(adapter)).toBe("expired");
+  stopAlert(userId);
+});
+
+it("finishes the one-time relay recording when the repeat expires with both switches off", async () => {
+  vi.stubEnv("PROTECT_TALKBACK_RTC", "false");
+  vi.stubEnv("PROTECT_TALKBACK_RTC_LOOPS", "false");
+  db.delete(schema.speakers).run();
+  seedSpeaker("A");
+  startAlert({ cueId: seedTtsCue("Expiring relay repeat"), userId });
+  updateSystemState({ alertUntil: Date.now() + 700 });
+  const adapter = fakeProtectAdapter();
+  const once = triggerManualRun(adapter, { source: "EMERGENCY", requestedBy: userId, localDate: "2026-12-08", localTime: "10:00",
+    audioFile: { name: "first", path: "first.mp3" } });
+  await vi.advanceTimersByTimeAsync(750);
+  expect(await tickAlert(adapter)).toBe("expired");
+  await vi.advanceTimersByTimeAsync(2500);
+  expect((await once).outcome.status).toBe("SUCCESS");
+  expect(sim.relayed).toHaveLength(24);
+  expect(sim.attempts).toEqual([]);
 });
