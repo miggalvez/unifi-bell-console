@@ -12,14 +12,17 @@ type Signalling = "ok" | "401-then-ok" | "silent" | "error-message" | "closes";
 const seams = vi.hoisted(() => ({
   signalling: "ok" as Signalling,
   /** Every signalling socket opened: its URL, headers, and what was sent on it. */
-  sockets: [] as { url: string; headers: Record<string, string>; sent: Record<string, unknown>[]; closed: boolean }[],
+  sockets: [] as {
+    url: string; headers: Record<string, string>; sent: Record<string, unknown>[]; closed: boolean; endSignalling(): void;
+  }[],
   /** Every peer made, with what was done to it, in order. */
   peers: [] as {
     log: string[];
     labels: string[];
     closed: boolean;
+    connected: boolean;
     setState(state: string): void;
-    channels: { label: string; closed: boolean; sent: number; fireClosed(): void }[];
+    channels: { label: string; closed: boolean; sent: number; fireOpen(): void; fireClosed(): void }[];
   }[],
   /** Labels whose channel never opens / closes instead of opening. */
   channelNeverOpens: new Set<string>(),
@@ -34,7 +37,7 @@ vi.mock("ws", async () => {
     private readonly record: (typeof seams.sockets)[number];
     constructor(url: string, opts: { headers: Record<string, string> }) {
       super();
-      this.record = { url, headers: opts.headers, sent: [], closed: false };
+      this.record = { url, headers: opts.headers, sent: [], closed: false, endSignalling: () => this.emit("close") };
       const nth = seams.sockets.push(this.record);
       setTimeout(() => {
         if (seams.signalling === "401-then-ok" && nth === 1) {
@@ -80,6 +83,7 @@ vi.mock("node-datachannel", () => {
         log: [`new iceServers=${config.iceServers.length}`],
         labels: [],
         closed: false,
+        connected: false,
         channels: [],
         setState: (s) => this.onState(s),
       };
@@ -102,14 +106,18 @@ vi.mock("node-datachannel", () => {
       // The real library refuses a candidate that comes before the description.
       if (!this.answered) throw new Error("no remote description yet");
       this.record.log.push(`candidate mid=${mid}: ${candidate}`);
-      setTimeout(() => this.onState("connected"), 0);
+      setTimeout(() => {
+        this.record.connected = true;
+        this.onState("connected");
+        if (!seams.channelNeverOpens.has("placeholder")) this.record.channels[0].fireOpen();
+      }, 0);
     }
     createDataChannel(label: string) {
       this.record.labels.push(label);
       if (label === "placeholder") setTimeout(() => this.onGathering("complete"), 0);
       let onOpen = () => {};
       let onClosed = () => {};
-      const channel = { label, closed: false, sent: 0, fireClosed: () => onClosed() };
+      const channel = { label, closed: false, sent: 0, fireOpen: () => onOpen(), fireClosed: () => onClosed() };
       this.record.channels.push(channel);
       if (label !== "placeholder") {
         setTimeout(() => {
@@ -175,6 +183,49 @@ beforeEach(() => {
 });
 
 describe("setting up the peer", () => {
+  it("waits for the placeholder acknowledgment before opening any speaker channels", async () => {
+    seams.channelNeverOpens.add("placeholder");
+    const bridge = new RtcBridge(fakeSession().session);
+    const opening = Promise.all(["a", "b", "c", "d"].map((id) => bridge.open(id)));
+    await vi.waitFor(() => expect(seams.peers[0]?.connected).toBe(true));
+    const peer = seams.peers[0];
+    expect(peer.labels).toEqual(["placeholder"]);
+    // The transport is connected, so signalling can finish before the ACK.
+    seams.sockets[0].endSignalling();
+    peer.channels[0].fireOpen();
+    expect((await opening).every((channel) => channel.isOpen())).toBe(true);
+    bridge.close();
+  });
+
+  it("reports the peer unavailable if the placeholder closes before acknowledgment", async () => {
+    seams.channelNeverOpens.add("placeholder");
+    const bridge = new RtcBridge(fakeSession().session);
+    const result = bridge.open("a").catch((err: unknown) => err);
+    await vi.waitFor(() => expect(seams.peers[0]?.connected).toBe(true));
+    seams.peers[0].channels[0].fireClosed();
+    expect(await result).toBeInstanceOf(RtcUnavailable);
+    expect(seams.peers[0].labels).toEqual(["placeholder"]);
+    expect(seams.peers[0].closed).toBe(true);
+    bridge.close();
+  });
+
+  it("keeps the connection deadline when the placeholder is never acknowledged", async () => {
+    seams.channelNeverOpens.add("placeholder");
+    vi.useFakeTimers();
+    try {
+      const bridge = new RtcBridge(fakeSession().session);
+      const result = bridge.connected().catch((err: unknown) => err);
+      await vi.waitFor(() => expect(seams.peers[0]?.connected).toBe(true));
+      await vi.advanceTimersByTimeAsync(RTC_CONNECT_TIMEOUT_MS);
+      expect(await result).toMatchObject({ name: "RtcUnavailable", message: expect.stringMatching(/acknowledge/) });
+      expect(seams.peers[0].labels).toEqual(["placeholder"]);
+      expect(seams.peers[0].closed).toBe(true);
+      bridge.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends one offer on the console's signalling socket, signed in as the console is", async () => {
     const { session } = fakeSession();
     const bridge = new RtcBridge(session);

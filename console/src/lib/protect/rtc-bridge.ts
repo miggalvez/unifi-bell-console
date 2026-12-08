@@ -325,6 +325,13 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
     const peer: Peer = { pc, ws, alive: false, channels: new Set() };
 
     let settled = false;
+    let placeholderOpen = false;
+    const resolveIfReady = (): void => {
+      if (settled || !peer.alive || !placeholderOpen) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(peer);
+    };
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
@@ -333,7 +340,9 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
       reject(err);
     };
     const timer = setTimeout(
-      () => fail(new Error(`no WebRTC connection to the console within ${RTC_CONNECT_TIMEOUT_MS / 1000}s`)),
+      () => fail(new Error(peer.alive
+        ? "the console did not acknowledge the WebRTC placeholder channel before the connection timeout"
+        : `no WebRTC connection to the console within ${RTC_CONNECT_TIMEOUT_MS / 1000}s`)),
       RTC_CONNECT_TIMEOUT_MS,
     );
 
@@ -377,10 +386,12 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
     ws.on("unexpected-response", (_req, res) => fail(new HandshakeRefused(res.statusCode ?? 0)));
     // After the peer is up the socket has done its job: it may close, or fail,
     // without that meaning anything for the audio.
-    ws.on("error", (err) => fail(err));
-    ws.on("close", () => fail(new Error("the console closed the WebRTC signalling connection before the peer connected")));
+    ws.on("error", (err) => { if (!peer.alive) fail(err); });
+    ws.on("close", () => {
+      if (!peer.alive) fail(new Error("the console closed the WebRTC signalling connection before the peer connected"));
+    });
     ws.on("message", (raw) => {
-      if (settled) return;
+      if (settled || peer.alive) return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -427,14 +438,12 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
       if (state === "closed") peerClosed();
       if (state === "connected") {
         if (settled) return;
-        settled = true;
-        clearTimeout(timer);
         peer.alive = true;
-        resolve(peer);
+        resolveIfReady();
       } else if (state === "failed" || state === "closed" || state === "disconnected") {
         // Before it connected this ends the attempt; afterwards it is how a
         // delivery in progress learns that its channels are gone.
-        const wasUp = peer.alive;
+        const wasUp = settled && peer.alive;
         peer.alive = false;
         fail(new Error(`the WebRTC connection to the console ${state === "closed" ? "closed" : state}`));
         // Let go of the sessions it held, or the speakers stay claimed by a
@@ -444,8 +453,17 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
     });
 
     try {
-      // Creating a channel is what starts the negotiation.
-      trackChannel(peer, pc.createDataChannel("placeholder"));
+      // libdatachannel 0.24.6 reports "connected" before it opens the initial
+      // channels. Adding speakers during that pass can send OPEN twice on the
+      // same stream, which makes the receiver close it. The placeholder's ACK
+      // means the initial pass has already selected its channels.
+      const placeholder = pc.createDataChannel("placeholder");
+      trackChannel(peer, placeholder, () => fail(new Error("the WebRTC placeholder channel closed during setup")));
+      placeholder.onError((message) => fail(new Error(`the WebRTC placeholder channel failed: ${message}`)));
+      placeholder.onOpen(() => {
+        placeholderOpen = true;
+        resolveIfReady();
+      });
     } catch (err) {
       fail(err as Error);
     }
