@@ -200,20 +200,23 @@ interface PlaybackStart {
   continuePacing: boolean;
 }
 
-// An all-live takeover continues on the next buffered frame. If any target
-// needs arming, let prior audio drain and give every room one opening burst
-// on the same clock. A transfer waits for the bounded initial opens (or
-// failures) so a newly targeted room cannot start a second behind the others.
+// Give new rooms a short chance to join an emergency on the same clock.
+const TAKEOVER_SYNC_WAIT_MS = 1_000;
+
 function startGate(speakers: number, transferred: boolean) {
   const { promise: start, resolve } = Promise.withResolvers<PlaybackStart>();
+  const deadline = transferred ? Date.now() + TAKEOVER_SYNC_WAIT_MS : Infinity;
   let readyAt = 0;
   let continuePacing = true;
   let remaining = speakers;
   let cap: ReturnType<typeof setTimeout> | undefined;
   const go = () => {
     clearTimeout(cap);
-    resolve({ at: Math.max(Date.now(), readyAt), continuePacing });
+    // A room can open just before the deadline and still need its arm delay.
+    // Each sender honors its own ready time and starts its file at frame zero.
+    resolve({ at: Math.max(Date.now(), Math.min(readyAt, deadline)), continuePacing });
   };
+  if (transferred) cap = setTimeout(go, TAKEOVER_SYNC_WAIT_MS);
   if (!remaining) go();
   return {
     start,

@@ -43,9 +43,10 @@ Playback goes through UniFi Protect three ways:
   direct playback paths and their usual retry and speaker-release timing.
   With WebRTC enabled, the worker coordinates recorded emergencies. A switch
   between already-playing rooms continues on their buffered clock. When a
-  replacement also targets new rooms, it waits for their initial connection
-  attempts and starts the ready rooms together once their startup waits have
-  elapsed. This can pause the previously playing rooms during a zone change.
+  replacement adds rooms, the sender gives them up to one second from channel
+  takeover to join the shared start. Ready rooms begin together. A late room
+  starts at the beginning of the announcement after its own connection and
+  startup wait. For a repeating alert, that room then repeats on its own clock.
   The worker keeps a channel for a successor only if it can use WebRTC in
   that room. Play once can finish when the repeat's time limit expires.
   Explicitly stopping or replacing that repeat interrupts the one-time recording.

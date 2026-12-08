@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Exercise the real scheduler, SQLite state, pacing and channel ownership.
 // Only the encoder and network endpoints are simulated.
@@ -7,9 +7,14 @@ const sim = vi.hoisted(() => ({
   attempts: [] as string[],
   relayed: [] as string[],
   sent: { hall: 0, gym: 0 },
-  trace: [] as { id: string; tag: number; at: number }[],
+  trace: [] as { id: string; tag: number; index: number; at: number }[],
+  slowRoom: undefined as { id: string; rtcMs: number; relayMs?: number } | undefined,
   closed: [] as string[], peersClosed: 0, encodeMs: 0, queued: false,
 }));
+
+function recordFrame(id: string, frame: Buffer) {
+  sim.trace.push({ id, tag: frame.at(-1)!, index: frame[7], at: Date.now() });
+}
 
 vi.mock("node:child_process", async () => {
   const { EventEmitter } = await import("node:events");
@@ -18,9 +23,9 @@ vi.mock("node:child_process", async () => {
       const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
       // 24 synthetic ADTS frames, just over one second of sender time.
       const tag = args.some(a => a.includes("second")) ? 2 : args.some(a => a.includes("third")) ? 3 : 1;
-      const frame = Buffer.from([255, 241, 0, 0, 1, 32, 0, 0, tag]);
+      const frames = Array.from({ length: 24 }, (_, i) => Buffer.from([255, 241, 0, 0, 1, 32, 0, i, tag]));
       setTimeout(() => {
-        proc.stdout.emit("data", Buffer.concat(Array.from({ length: 24 }, () => frame)));
+        proc.stdout.emit("data", Buffer.concat(frames));
         proc.emit("close", 0);
       }, sim.encodeMs);
       return proc;
@@ -43,9 +48,13 @@ vi.mock("ws", async () => {
       constructor(url: string) {
         super();
         this.speaker = new URL(url).searchParams.get("speaker")!;
-        setTimeout(() => this.emit("open"), 0);
+        const delay = sim.slowRoom?.id === this.speaker ? sim.slowRoom.relayMs : 0;
+        setTimeout(() => this.emit("open"), delay ?? 0);
       }
-      send() { sim.relayed.push(this.speaker); }
+      send(frame: Buffer) {
+        sim.relayed.push(this.speaker);
+        recordFrame(this.speaker, frame);
+      }
       close() { this.readyState = 3; }
     },
   };
@@ -57,6 +66,11 @@ vi.mock("@/lib/protect/rtc-bridge", () => ({
     close() { sim.peersClosed++; }
     async open(id: string) {
       sim.attempts.push(id);
+      const slow = sim.slowRoom;
+      if (slow?.id === id) {
+        await new Promise(resolve => setTimeout(resolve, slow.rtcMs));
+        if (slow.relayMs !== undefined) throw new Error("simulated channel open timeout");
+      }
       let open = true;
       if (id === "hall" && sim.mode === "refuse") {
         // The channel opens, then Core closes it before audio starts.
@@ -67,7 +81,7 @@ vi.mock("@/lib/protect/rtc-bridge", () => ({
         pending: () => sim.queued,
         send(frame: Buffer) {
           if (!open) throw new Error("the speaker's channel has closed");
-          sim.trace.push({ id, tag: frame.at(-1)!, at: Date.now() });
+          recordFrame(id, frame);
           if (id === "hall" || id === "gym") sim.sent[id]++;
           if (id === "hall" && sim.mode === "drop" && sim.sent.hall === 10) {
             // Frame 11 is due about 27 ms after the initial burst. Drop the
@@ -95,6 +109,7 @@ beforeEach(() => {
   sim.attempts.length = sim.relayed.length = 0;
   sim.sent = { hall: 0, gym: 0 };
   sim.queued = false;
+  sim.slowRoom = undefined;
   sim.trace.length = sim.closed.length = sim.peersClosed = sim.encodeMs = 0;
   updateSystemState({ speakerBusyUntil: null, workerHeartbeatAt: Date.now() });
 });
@@ -144,6 +159,42 @@ it.each(["once", "repeat"])("aligns fresh and reused rooms for a %s override", a
   expect(times("b")).toEqual(times("c"));
   expect(sim.attempts).toEqual(["a", "b", "c"]);
   expect(sim.closed.sort()).toEqual(["a", "b", "c"]);
+});
+
+describe.each(["Play once", "repeat"])("%s emergency takeover", mode => {
+  it.each([
+    { path: "WebRTC", rtcMs: 850, relayMs: undefined, lateStart: 1850 },
+    { path: "relay fallback", rtcMs: 4900, relayMs: 4900, lateStart: 10_200 },
+  ])("starts ready rooms promptly and plays from frame zero on late $path", async ({ rtcMs, relayMs, lateStart }) => {
+    const readyRooms = ["a", "b", "c"];
+    const targets = [...readyRooms, "d"];
+    const old = streamLoopToSpeakers(readyRooms, {
+      rtc: true, files: ["first"], until: Date.now() + 60_000, shouldStop: () => false,
+    });
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(new Set(sim.trace.map(p => p.id))).toEqual(new Set(readyRooms));
+    sim.slowRoom = { id: "d", rtcMs, relayMs };
+    const at = Date.now();
+    const options = { rtc: true, override: true, files: ["second"] };
+    const next = mode === "Play once" ? streamToSpeakers(targets, options) :
+      streamLoopToSpeakers(targets, { ...options, until: at + 14_000, shouldStop: () => false });
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect((await old).ended).toBe("stopped");
+    expect((await next).missed).toEqual([]);
+
+    const packets = (id: string) => sim.trace.filter(p => p.id === id && p.tag === 2);
+    const readyTimes = packets("a").map(p => p.at);
+    const readyDelay = readyTimes[0] - at;
+    expect(readyDelay).toBeLessThanOrEqual(1000);
+    for (const id of readyRooms) expect(packets(id).map(p => p.at)).toEqual(readyTimes);
+    expect(packets("d")[0].at - at).toBe(lateStart);
+    const cycle = Array.from({ length: 24 }, (_, i) => i);
+    const expected = mode === "Play once" ? cycle : [...cycle, ...cycle];
+    for (const id of targets) {
+      const indices = packets(id).map(p => p.index);
+      expect(mode === "Play once" ? indices : indices.slice(0, expected.length)).toEqual(expected);
+    }
+  });
 });
 
 it("only recovers unfinished worker recordings created before startup", () => {
