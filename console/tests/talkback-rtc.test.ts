@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 // WebSocket, and the peer itself — so what is under test is which way each
 // speaker's audio goes, and what the result says about it.
 
-type ChannelMode = "ok" | "will-not-open" | "refused-by-protect" | "cut-off";
+type ChannelMode = "ok" | "will-not-open" | "refused-by-protect" | "cut-off" | "closes-while-waiting";
 
 const seams = vi.hoisted(() => ({
   /** Whether the peer can be set up at all. */
@@ -119,6 +119,12 @@ vi.mock("@/lib/protect/rtc-bridge", () => ({
       return {
         isOpen: () => open,
         send() {
+          // The channel closed during the wait before this frame, after the
+          // sender had looked and found it open: the send itself is the news.
+          if (mode === "closes-while-waiting" && sent >= 2) {
+            open = false;
+            throw new Error("the speaker's channel has closed");
+          }
           if (!open) throw new Error("the speaker's channel has closed");
           if (!seams.channelFirstSendAt.has(speakerId)) seams.channelFirstSendAt.set(speakerId, Date.now());
           seams.channelSends.set(speakerId, (seams.channelSends.get(speakerId) ?? 0) + 1);
@@ -237,6 +243,15 @@ describe("streamToSpeakers over the console's data channel", () => {
     expect(r.bridged).toBe(2);
   });
 
+  it("a channel that closes while a frame waits its turn is a shortfall too, with its reason, and is not replayed", async () => {
+    reset({ gym: "closes-while-waiting" });
+    const r = await streamToSpeakers(["hall", "gym"], { beeps: 1, rtc: true });
+    expect(r.sent[0]).toBe(5);
+    expect(r.missed).toEqual([{ speakerId: "gym", partial: true, error: "the speaker's channel has closed" }]);
+    expect(seams.channelSends.get("gym")).toBe(2);
+    expect(wsTotal()).toBe(0);
+  });
+
   it("a speaker being sent its audio directly keeps its WebSocket and gets no channel", async () => {
     reset();
     const r = await streamToSpeakers(["hall", "gym"], {
@@ -306,6 +321,25 @@ describe("streamLoopToSpeakers over the console's data channel", () => {
       expect(wsTotal()).toBe(0);
       expect(r.bridged).toBe(1);
       expect(r.cycles).toBeGreaterThan(0);
+      expect(r.ended).toBe("stopped");
+    },
+    20_000,
+  );
+
+  it(
+    "a channel that closes while a frame waits its turn is reopened too, instead of ending that room's alert",
+    async () => {
+      reset({ hall: "closes-while-waiting" });
+      seams.channelsAfterFirst.set("hall", "ok");
+      const r = await loop(["hall", "gym"], {
+        until: Date.now() + 60_000,
+        rtc: true,
+        shouldStop: () => seams.channelsOpened.filter((id) => id === "hall").length >= 2 && (seams.channelSends.get("hall") ?? 0) >= 2 + 10,
+      });
+      expect(seams.channelsOpened.filter((id) => id === "hall")).toHaveLength(2);
+      expect(r.reconnects).toBe(1);
+      expect(r.missed).toEqual([]);
+      expect(wsTotal()).toBe(0);
       expect(r.ended).toBe("stopped");
     },
     20_000,

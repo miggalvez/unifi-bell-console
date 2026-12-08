@@ -305,6 +305,25 @@ function socketLink(ws: WebSocket): Link {
   };
 }
 
+/**
+ * Hands the session one frame for a loop; false when it turned out to be gone.
+ *
+ * A loop looks at isOpen() and then waits for the frame's moment, so the
+ * session can close in between. Protect's relay swallows a frame sent after
+ * that; a data channel throws. To a loop both are a dead connection, to be
+ * reconnected like any other — not an error that ends this speaker's part
+ * while the other rooms carry on without it. (A one-shot stream has nothing
+ * to reconnect: there the error stands, and names the shortfall.)
+ */
+function sendFrame(link: Link, frame: Buffer): boolean {
+  try {
+    link.send(frame);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function bridgeLink(channel: BridgeChannel): Link {
   return {
     bridged: true,
@@ -892,10 +911,10 @@ async function loopOneSpeaker(
             // An earlier direct frame was refused. This one, and the rest, go
             // through Protect — never both ways for the same frame.
             sink = null;
-            link.send(frame);
+            if (!sendFrame(link, frame)) return false;
           }
-        } else {
-          link.send(frame);
+        } else if (!sendFrame(link, frame)) {
+          return false;
         }
         i++;
         frames++;
