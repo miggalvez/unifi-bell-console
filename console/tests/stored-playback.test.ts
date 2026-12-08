@@ -1016,4 +1016,216 @@ describe("keeping the bell's copy on the speakers", () => {
     expect(adapter.setSpeakerAudioList).not.toHaveBeenCalled();
     expect(readCopies()).toEqual([]);
   });
+
+  describe("works only inside its own claim on the speakers", () => {
+    /** The bell's audio was replaced: two lists to change, then two old files to delete. */
+    function replacedBell(name: string) {
+      const newBell = soundFile(name, `a replacement called ${name}`);
+      const cueId = scheduleBell(newBell, "School Bell");
+      rememberCopy(); // the old bell: RING + TWIN, no longer used by any bell
+      const made = protect(
+        [{ id: RING, originalName: ownName(bell.sha256) }, { id: TWIN, originalName: ownName(bell.sha256) }],
+        { [HALL]: [RING], [OFFICE]: [RING] },
+      );
+      return { ...made, newBell, cueId };
+    }
+
+    it("gives every change only the time that is left of its claim", async () => {
+      const { adapter } = replacedBell("timed-replacement.mp3");
+      await syncStoredCopies(adapter, encode);
+
+      const limits = [
+        ...vi.mocked(adapter.setSpeakerAudioList).mock.calls.map((c) => c[2]),
+        ...vi.mocked(adapter.deleteRingtone).mock.calls.map((c) => c[1]),
+      ];
+      expect(limits).toHaveLength(4);
+      for (const ms of limits) {
+        expect(ms).toBeGreaterThan(0);
+        // Changes are sent in the first second and a half; the rest of the
+        // claim is for Protect and the speakers to finish in.
+        expect(ms).toBeLessThanOrEqual(1_500);
+      }
+    });
+
+    it("stops when its time with the speakers runs out, and finishes the job on the next pass", async () => {
+      scheduleBell(bell, "School Bell");
+      const { adapter, state } = protect([], { [HALL]: [], [OFFICE]: [] });
+      // Protect is slow today: each list change takes 1.2 seconds.
+      vi.mocked(adapter.setSpeakerAudioList).mockImplementation(async (id, list) => {
+        await new Promise((r) => setTimeout(r, 1_200));
+        return (state.lists[id] = list);
+      });
+      const claimed = Date.now();
+      const first = await throughTheRetryWait(() => syncStoredCopies(adapter, encode), true);
+
+      expect(first).toMatchObject({ ran: true, busy: true, assigned: 1, reason: "its time with the speakers ran out" });
+      expect(adapter.setSpeakerAudioList).toHaveBeenCalledTimes(1);
+      expect(state.lists).toEqual({ [HALL]: [NEW_MP3], [OFFICE]: [] });
+      // It did not take the speakers for any longer to get the job done.
+      expect(getSystemState().speakerBusyUntil ?? 0).toBeLessThanOrEqual(claimed + 3_600);
+
+      updateSystemState({ speakerBusyUntil: null }); // a minute later
+      const second = await throughTheRetryWait(() => syncStoredCopies(adapter, encode), true);
+      expect(second).toMatchObject({ ran: true, uploaded: 0, assigned: 1, errors: [] });
+      expect(second.busy).toBeUndefined();
+      expect(state.lists).toEqual({ [HALL]: [NEW_MP3], [OFFICE]: [NEW_MP3] });
+      expect(adapter.uploadRingtone).toHaveBeenCalledTimes(1);
+    });
+
+    const takeovers: [string, (cueId: number) => void][] = [
+      ["an emergency alert has started", (cueId) => updateSystemState({ alertCueId: cueId })],
+      ["the speakers have passed to something else", () => updateSystemState({ speakerBusyUntil: Date.now() + 9_000 })],
+    ];
+    it.each(takeovers)("makes no further change once %s", async (_what, takeOver) => {
+      const { adapter, state, newBell, cueId } = replacedBell("interrupted-replacement.mp3");
+      // It happens while the first speaker's list is being changed.
+      vi.mocked(adapter.setSpeakerAudioList).mockImplementationOnce(async (id, list) => {
+        takeOver(cueId);
+        return (state.lists[id] = list);
+      });
+      const first = await syncStoredCopies(adapter, encode);
+
+      expect(first).toMatchObject({ ran: true, busy: true, assigned: 1, removed: 0, reason: "the speakers are in use" });
+      expect(adapter.setSpeakerAudioList).toHaveBeenCalledTimes(1);
+      expect(adapter.deleteRingtone).not.toHaveBeenCalled();
+      expect(state.lists[OFFICE]).toEqual([RING]);
+      // The old copy stays on record, so the files left in Protect are not forgotten.
+      expect(readCopies().map((c) => c.sha256)).toEqual([newBell.sha256, bell.sha256]);
+
+      updateSystemState({ speakerBusyUntil: null, alertCueId: null });
+      const second = await syncStoredCopies(adapter, encode);
+      expect(second).toMatchObject({ ran: true, uploaded: 0, assigned: 1, removed: 2, errors: [] });
+      expect(state.lists).toEqual({ [HALL]: [NEW_MP3], [OFFICE]: [NEW_MP3] });
+      expect(state.files.map((f) => f.id).sort()).toEqual([NEW_MP3, NEW_OGG].sort());
+      expect(readCopies().map((c) => c.sha256)).toEqual([newBell.sha256]);
+    });
+
+    it("a list change that was cut off still starts the one-minute wait — Protect may have made it all the same", async () => {
+      scheduleBell(bell, "School Bell");
+      const { adapter, state } = protect([], { [HALL]: [] });
+      vi.mocked(adapter.setSpeakerAudioList).mockImplementationOnce(async (id, list) => {
+        state.lists[id] = list;
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      });
+      const before = Date.now();
+      const report = await syncStoredCopies(adapter, encode);
+
+      expect(report.assigned).toBe(0);
+      expect(report.errors).toEqual([`could not update ${HALL}: The operation was aborted due to timeout`]);
+      expect(readCopies()[0].assignedAt).toBeGreaterThanOrEqual(before);
+    });
+
+    it("a list change that never left the console starts no wait", async () => {
+      scheduleBell(bell, "School Bell");
+      const { adapter } = protect([], { [HALL]: [] });
+      vi.mocked(adapter.setSpeakerAudioList).mockRejectedValueOnce(netError("ECONNREFUSED"));
+      await syncStoredCopies(adapter, encode);
+      expect(readCopies()[0].assignedAt).toBe(0);
+    });
+  });
+
+  describe("forgets none of its own files in Protect", () => {
+    it("an old copy whose twin would not delete is cleared away on a later pass, though its MP3 is gone", async () => {
+      const newBell = soundFile("third-replacement.mp3", "one more bell");
+      scheduleBell(newBell, "School Bell");
+      rememberCopy();
+      const { adapter, state } = protect(
+        [{ id: RING, originalName: ownName(bell.sha256) }, { id: TWIN, originalName: ownName(bell.sha256) }],
+        { [HALL]: [RING] },
+      );
+      // The MP3 goes; its twin will not, this time.
+      vi.mocked(adapter.deleteRingtone).mockImplementationOnce(async (id) => {
+        state.files = state.files.filter((f) => f.id !== id);
+      });
+      vi.mocked(adapter.deleteRingtone).mockRejectedValueOnce(new Error("DELETE -> HTTP 500"));
+      const first = await syncStoredCopies(adapter, encode);
+
+      expect(first).toMatchObject({ removed: 1, errors: [`could not remove ${TWIN}: DELETE -> HTTP 500`] });
+      expect(state.files.map((f) => f.id).sort()).toEqual([NEW_MP3, NEW_OGG, TWIN].sort());
+      expect(readCopies().map((c) => c.sha256)).toEqual([newBell.sha256, bell.sha256]);
+
+      // Ten minutes later only the twin is left of the old copy. It is still the console's to remove.
+      updateSystemState({ speakerBusyUntil: null });
+      const second = await syncStoredCopies(adapter, encode);
+      expect(second).toMatchObject({ uploaded: 0, removed: 1, errors: [] });
+      expect(vi.mocked(adapter.deleteRingtone).mock.calls.map((c) => c[0])).toEqual([RING, TWIN, TWIN]);
+      expect(state.files.map((f) => f.id).sort()).toEqual([NEW_MP3, NEW_OGG].sort());
+      expect(readCopies().map((c) => c.sha256)).toEqual([newBell.sha256]);
+    });
+
+    it("uploads again when the MP3 was removed in Protect, and clears away the twin it left behind", async () => {
+      scheduleBell(bell, "School Bell");
+      rememberCopy();
+      const { adapter, state } = protect([{ id: TWIN, originalName: ownName(bell.sha256) }], { [HALL]: [], [OFFICE]: [] });
+      const report = await syncStoredCopies(adapter, encode);
+
+      expect(report).toMatchObject({ ran: true, uploaded: 1, assigned: 2, removed: 1, errors: [] });
+      expect(vi.mocked(adapter.deleteRingtone).mock.calls.map((c) => c[0])).toEqual([TWIN]);
+      expect(state.files.map((f) => f.id).sort()).toEqual([NEW_MP3, NEW_OGG].sort());
+      expect(readCopies()).toMatchObject([{ sha256: bell.sha256, ringtoneId: NEW_MP3, siblingIds: [NEW_OGG] }]);
+    });
+
+    it("a bell rings from the copy that is in Protect, not from a leftover record of the same sound", async () => {
+      scheduleBell(bell, "School Bell");
+      rememberCopy();
+      const { adapter } = protect([{ id: TWIN, originalName: ownName(bell.sha256) }], { [HALL]: [], [OFFICE]: [] });
+      vi.mocked(adapter.deleteRingtone).mockRejectedValue(new Error("DELETE -> HTTP 500"));
+      await syncStoredCopies(adapter, encode);
+      // Two records of one sound: the copy in use first, then the leftover.
+      expect(readCopies().map((c) => c.ringtoneId)).toEqual([NEW_MP3, RING]);
+
+      // Ten minutes on, the bell rings.
+      setSetting(COPIES_SETTING, readCopies().map((c) => ({ ...c, assignedAt: Date.now() - 600_000 })));
+      updateSystemState({ speakerBusyUntil: null });
+      const ringing = adapterFor({
+        listPrivateSpeakers: vi
+          .fn()
+          .mockResolvedValue([inProtect(hall, { audioList: [NEW_MP3] }), inProtect(office, { audioList: [NEW_MP3] })]),
+      });
+      const outcome = await executeClaimedRun(ringing, bellRun());
+
+      expect(outcome.status).toBe("SUCCESS");
+      expect(vi.mocked(ringing.playStoredAudio).mock.calls.map((c) => c[1])).toEqual([NEW_MP3, NEW_MP3]);
+      expect(streamMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps a leftover record through a pass that had to step aside", async () => {
+      scheduleBell(bell, "School Bell");
+      rememberCopy();
+      const { adapter, state } = protect([{ id: TWIN, originalName: ownName(bell.sha256) }], { [HALL]: [] });
+      // Something starts while the bell is being encoded.
+      const duringEncode = vi.fn(async () => {
+        updateSystemState({ speakerBusyUntil: Date.now() + 9_000 });
+        return Buffer.from("encoded mp3");
+      });
+      const first = await syncStoredCopies(adapter, duringEncode);
+      expect(first).toMatchObject({ busy: true, uploaded: 1, removed: 0 });
+      expect(readCopies().map((c) => c.ringtoneId)).toEqual([NEW_MP3, RING]);
+
+      updateSystemState({ speakerBusyUntil: null });
+      const second = await syncStoredCopies(adapter, duringEncode);
+      expect(second).toMatchObject({ uploaded: 0, assigned: 1, removed: 1, errors: [] });
+      expect(state.files.map((f) => f.id).sort()).toEqual([NEW_MP3, NEW_OGG].sort());
+      expect(readCopies().map((c) => c.ringtoneId)).toEqual([NEW_MP3]);
+    });
+
+    it("keeps no leftover record for a twin that the copy in use counts as its own", async () => {
+      // The MP3 was removed and uploaded again by another hand under the same
+      // name; the twin now belongs with that one and must not be deleted.
+      scheduleBell(bell, "School Bell");
+      rememberCopy();
+      const other = "33333333-aaaa-bbbb-cccc-000000000003.mp3";
+      const { adapter, state } = protect(
+        [{ id: TWIN, originalName: ownName(bell.sha256) }, { id: other, originalName: ownName(bell.sha256) }],
+        { [HALL]: [other] },
+      );
+      const report = await syncStoredCopies(adapter, encode);
+
+      expect(report).toMatchObject({ uploaded: 0, removed: 0, errors: [] });
+      expect(adapter.deleteRingtone).not.toHaveBeenCalled();
+      expect(state.files).toHaveLength(2);
+      expect(readCopies()).toMatchObject([{ sha256: bell.sha256, ringtoneId: other, siblingIds: [TWIN] }]);
+      expect(readCopies()).toHaveLength(1);
+    });
+  });
 });

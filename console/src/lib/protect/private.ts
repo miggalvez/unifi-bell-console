@@ -163,7 +163,7 @@ export class PrivateSession {
   private async exchange(
     method: string,
     path: string,
-    opts: { body?: unknown; form?: FormData; timeoutMs?: number },
+    opts: { body?: unknown; form?: FormData; timeoutMs?: number; signal?: AbortSignal },
     retried = false,
   ): Promise<{ res: Response; ms: number }> {
     if (!this.cookie) await this.login();
@@ -179,7 +179,13 @@ export class PrivateSession {
       headers,
       body: opts.form ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body)),
       dispatcher,
-      ...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
+      // `signal` is one limit for the whole call, a repeat after signing in
+      // again included; `timeoutMs` is a limit per attempt.
+      ...(opts.signal
+        ? { signal: opts.signal }
+        : opts.timeoutMs
+          ? { signal: AbortSignal.timeout(opts.timeoutMs) }
+          : {}),
     });
     const ms = performance.now() - t0;
     this.captureCsrf(res);
@@ -343,10 +349,13 @@ export class PrivateSession {
     return (await res.json()) as RingtoneFile[];
   }
 
-  /** Protect also takes a deleted sound off every speaker's list. 404 = already gone. */
-  async deleteRingtone(id: string): Promise<void> {
+  /**
+   * Protect also takes a deleted sound off every speaker's list. 404 = already
+   * gone. `withinMs` limits the whole call for a caller working to a deadline.
+   */
+  async deleteRingtone(id: string, withinMs?: number): Promise<void> {
     const path = `/proxy/protect/api/files/ringtones/${encodeURIComponent(id)}`;
-    const { res } = await this.request("DELETE", path);
+    const { res } = await this.exchange("DELETE", path, { signal: withinMs ? AbortSignal.timeout(withinMs) : undefined });
     const text = (await res.text().catch(() => "")).slice(0, 300);
     if (res.status === 404) return;
     if (res.status < 200 || res.status >= 300) {
@@ -357,13 +366,19 @@ export class PrivateSession {
   /**
    * Replaces the list of sounds a speaker keeps in its own storage; the
    * speaker downloads what is new. Returns the list Protect now holds.
+   * `withinMs` limits the whole call for a caller working to a deadline.
    */
-  async setSpeakerAudioList(speakerId: string, audioList: string[]): Promise<string[]> {
-    const updated = await this.requireJson<PrivateSpeaker>(
-      "PATCH",
-      `/proxy/protect/api/speakers/${encodeURIComponent(speakerId)}`,
-      { audioList },
-    );
+  async setSpeakerAudioList(speakerId: string, audioList: string[], withinMs?: number): Promise<string[]> {
+    const path = `/proxy/protect/api/speakers/${encodeURIComponent(speakerId)}`;
+    const { res } = await this.exchange("PATCH", path, {
+      body: { audioList },
+      signal: withinMs ? AbortSignal.timeout(withinMs) : undefined,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      const text = (await res.text().catch(() => "")).slice(0, 300);
+      throw new Error(`PATCH ${path} -> HTTP ${res.status}${text ? ` ${text}` : ""}`);
+    }
+    const updated = (await res.json()) as PrivateSpeaker;
     return Array.isArray(updated.audioList) ? updated.audioList.filter((x): x is string => typeof x === "string") : [];
   }
 

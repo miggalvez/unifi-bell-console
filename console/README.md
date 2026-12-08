@@ -66,8 +66,12 @@ the command, so Activity records which speakers accepted. The rules:
   says why, until someone listens again and updates the setting.
 - Up to four bell sounds are kept on the speakers; replacing a bell's audio
   replaces its copy within ten minutes (the bell is streamed meanwhile). The
-  worker changes the speakers' lists only while nothing is playing or due, and
-  removes only files it has on record as its own uploads.
+  worker changes the speakers' lists only while nothing is playing or due: it
+  claims the speakers as a sound would, sends its changes in the first second
+  and a half of that claim, and stops at once if an alert or anything else
+  takes the speakers. Whatever is left is done on its next pass, a minute
+  later. It removes only files it has on record as its own uploads, and keeps
+  that record until every one of them is gone from Protect.
 
 Triggers come back the other way too: **keychain remotes** (UniFi USL fobs).
 Admins map fob buttons to console actions on the Remotes page and the console
@@ -298,7 +302,7 @@ Key facts the .env comments don't cover:
 ## Tests & verification
 
 ```
-npm test                        # 406 unit tests: DST materialization, exactly-once
+npm test                        # 420 unit tests: DST materialization, exactly-once
                                 # claims, no-double-bell executor, speaker lock,
                                 # repeating alerts, drill sequences, TTS voices, auth,
                                 # bells from the speakers' own storage

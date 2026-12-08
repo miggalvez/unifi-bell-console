@@ -38,8 +38,8 @@ export interface ProtectAdapter {
   listPrivateSpeakers(): Promise<PrivateSpeaker[]>;
   listRingtones(): Promise<RingtoneFile[]>;
   uploadRingtone(mp3: Buffer, fileName: string): Promise<RingtoneFile[]>;
-  deleteRingtone(id: string): Promise<void>;
-  setSpeakerAudioList(speakerId: string, audioList: string[]): Promise<string[]>;
+  deleteRingtone(id: string, withinMs?: number): Promise<void>;
+  setSpeakerAudioList(speakerId: string, audioList: string[], withinMs?: number): Promise<string[]>;
   playStoredAudio(speakerId: string, ringtoneId: string): Promise<{ status: number; ms: number; detail?: string }>;
 }
 
@@ -59,8 +59,9 @@ export const realAdapter: ProtectAdapter = {
   listPrivateSpeakers: () => getPrivateSession().listPrivateSpeakers(),
   listRingtones: () => getPrivateSession().listRingtones(),
   uploadRingtone: (mp3, fileName) => getPrivateSession().uploadRingtone(mp3, fileName),
-  deleteRingtone: (id) => getPrivateSession().deleteRingtone(id),
-  setSpeakerAudioList: (speakerId, audioList) => getPrivateSession().setSpeakerAudioList(speakerId, audioList),
+  deleteRingtone: (id, withinMs) => getPrivateSession().deleteRingtone(id, withinMs),
+  setSpeakerAudioList: (speakerId, audioList, withinMs) =>
+    getPrivateSession().setSpeakerAudioList(speakerId, audioList, withinMs),
   playStoredAudio: (speakerId, ringtoneId) => getPrivateSession().playStoredAudio(speakerId, ringtoneId),
 };
 

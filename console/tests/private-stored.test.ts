@@ -76,6 +76,44 @@ describe("PrivateSession — sounds stored on the speakers", () => {
     expect(calls[0].body).toEqual({ audioList: ["a", RING] });
   });
 
+  it("a list change and a delete are cut off at the limit their caller gives them, and have none otherwise", async () => {
+    const speaker = `/proxy/protect/api/speakers/${SPEAKER}`;
+    const file = `${FILES}/${RING}`;
+    const ok = { status: 200, body: JSON.stringify({ id: SPEAKER, audioList: [RING] }) };
+    const calls = protect({ [`PATCH ${speaker}`]: [ok, ok], [`DELETE ${file}`]: [{ status: 204 }, { status: 204 }] });
+    const session = new PrivateSession("u", "p");
+
+    await session.setSpeakerAudioList(SPEAKER, [RING], 900);
+    await session.deleteRingtone(RING, 900);
+    await session.setSpeakerAudioList(SPEAKER, [RING]);
+    await session.deleteRingtone(RING);
+
+    expect(calls.map((c) => c.method)).toEqual(["PATCH", "DELETE", "PATCH", "DELETE"]);
+    expect(calls[0].signal).toBeInstanceOf(AbortSignal);
+    expect(calls[1].signal).toBeInstanceOf(AbortSignal);
+    expect(calls[2].signal).toBeUndefined();
+    expect(calls[3].signal).toBeUndefined();
+  });
+
+  it("a list change Protect refuses is an error, with Protect's reason", async () => {
+    const speaker = `/proxy/protect/api/speakers/${SPEAKER}`;
+    protect({ [`PATCH ${speaker}`]: [{ status: 400, body: '{"error":"Unknown ringtone"}' }] });
+    await expect(new PrivateSession("u", "p").setSpeakerAudioList(SPEAKER, [RING], 900)).rejects.toThrow(
+      /HTTP 400 .*Unknown ringtone/,
+    );
+  });
+
+  it("one limit covers the whole call, a repeat after signing in again included", async () => {
+    const speaker = `/proxy/protect/api/speakers/${SPEAKER}`;
+    const calls = protect({
+      [`PATCH ${speaker}`]: [{ status: 401 }, { status: 200, body: JSON.stringify({ id: SPEAKER, audioList: [RING] }) }],
+    });
+    await new PrivateSession("u", "p").setSpeakerAudioList(SPEAKER, [RING], 900);
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1].signal).toBe(calls[0].signal);
+  });
+
   it("uploads an MP3 as a file marked for speakers and returns every file Protect made from it", async () => {
     const made = [
       { id: "22222222.ogg", originalName: "bell-console-abc" },

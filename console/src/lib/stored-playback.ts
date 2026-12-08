@@ -34,7 +34,7 @@ import { db, schema } from "@/lib/db/client";
 import type { ProtectAdapter } from "@/lib/protect/adapter";
 import { errorDetail, isPreTransmission } from "@/lib/protect/errors";
 import { STORED_PLAY_TIMEOUT_MS, type PrivateSpeaker, type RingtoneFile } from "@/lib/protect/private";
-import { tryClaimSpeaker } from "@/lib/speaker-lock";
+import { COOLDOWN_MS, tryClaimSpeaker } from "@/lib/speaker-lock";
 import { getSetting, getSystemState, setSetting } from "@/lib/state";
 
 /** Where the console remembers which Protect file holds which sound. */
@@ -64,8 +64,15 @@ const BELL_TIME_READ_MS = 4_000;
  * while their lists are changed, so that nothing starts playing into a
  * download. Kept under the four seconds a button press waits for the
  * speakers: housekeeping may make a press wait its turn, never refuse it.
+ *
+ * Every change is sent inside this first part of the claim, so that Protect
+ * and a speaker told to download always have the cushion left to finish in.
+ * What does not fit is left for the next pass.
  */
 const SYNC_HOLD_MS = 1_500;
+
+/** A change is not started with less than this left before its deadline. */
+const SYNC_MIN_CALL_MS = 400;
 
 /**
  * A speaker that refuses answers at once (41–296 ms in every test). Protect
@@ -259,7 +266,10 @@ export interface SyncReport {
   /** False when the pass was skipped; `reason` then says why (absent = switched off). */
   ran: boolean;
   reason?: string;
-  /** Skipped only because the speakers were in use — worth trying again soon. */
+  /**
+   * Not started, or stopped part-way, because the speakers were in use or the
+   * pass ran out of its time with them — worth trying again soon.
+   */
   busy?: boolean;
   uploaded: number;
   removed: number;
@@ -315,8 +325,14 @@ export async function syncStoredCopies(
   const wantedShas = new Set(wanted.map((w) => w.sha256));
   const files = await adapter.listRingtones();
   const present = new Set(files.map((f) => f.id));
-  // A copy someone removed in Protect is simply gone; it is uploaded afresh below.
-  const copies = readCopies().filter((c) => present.has(c.ringtoneId));
+  const recorded = readCopies();
+  // A copy whose MP3 is gone from Protect cannot be played: its sound is
+  // uploaded afresh below. If something else made from the same upload is
+  // still there (a twin that would not delete, say), the record stays until
+  // that has been cleared away too — otherwise it would sit in Protect for
+  // good, taking up one of its few places.
+  const copies = recorded.filter((c) => present.has(c.ringtoneId));
+  const remnants = recorded.filter((c) => !present.has(c.ringtoneId) && c.siblingIds.some((id) => present.has(id)));
 
   // 1. Every bell sound has a copy: one already known, one recognised by its
   //    name (after a restored database), or one uploaded now.
@@ -352,10 +368,12 @@ export async function syncStoredCopies(
   //    could not see the original.
   const tidy = unreadable.length === 0;
   const keep = tidy ? copies.filter((c) => wantedShas.has(c.sha256)) : copies;
+  // Never a file that a copy being kept counts as its own.
+  const kept = new Set(keep.flatMap((c) => [c.ringtoneId, ...c.siblingIds]));
   const staleIds = new Set<string>();
   if (tidy) {
-    for (const c of copies) {
-      if (!wantedShas.has(c.sha256)) for (const id of [c.ringtoneId, ...c.siblingIds]) staleIds.add(id);
+    for (const c of [...copies.filter((x) => !wantedShas.has(x.sha256)), ...remnants]) {
+      for (const id of [c.ringtoneId, ...c.siblingIds]) if (!kept.has(id)) staleIds.add(id);
     }
   }
 
@@ -379,24 +397,54 @@ export async function syncStoredCopies(
   }
   const deletions = [...staleIds].filter((id) => present.has(id));
 
+  const deleted = new Set<string>();
   if (listChanges.length > 0 || deletions.length > 0) {
     // Encoding and uploading take time, and something may have started since
     // this pass looked. Changing a list makes a speaker download: claim the
     // speakers for that, exactly as a sound would, or leave it for next time.
-    const inUseNow = speakersInUse(Date.now()) ?? (tryClaimSpeaker(SYNC_HOLD_MS) === null ? null : "the speakers are in use");
+    const claimedAt = Date.now();
+    const inUseNow =
+      speakersInUse(claimedAt) ?? (tryClaimSpeaker(SYNC_HOLD_MS, claimedAt) === null ? null : "the speakers are in use");
     if (inUseNow) {
       // What was uploaded is remembered; nothing on the speakers was touched.
-      setSetting(COPIES_SETTING, copies);
+      setSetting(COPIES_SETTING, [...copies, ...remnants]);
       return { ...report, reason: inUseNow, busy: true };
     }
 
+    // The claim is all the time this pass has. Before every change it checks
+    // that the claim is still its own — an alert takes the speakers without
+    // asking, and anything else may take them the moment the claim ends — and
+    // that there is time left; each request is cut off at the deadline.
+    const changeBy = claimedAt + SYNC_HOLD_MS;
+    const claimedUntil = changeBy + COOLDOWN_MS;
+    const cutShort = (): { why: string } | { ms: number } => {
+      const state = getSystemState();
+      if (state.alertCueId != null || state.drillSequenceId != null || state.speakerBusyUntil !== claimedUntil) {
+        return { why: "the speakers are in use" };
+      }
+      const ms = changeBy - Date.now();
+      return ms < SYNC_MIN_CALL_MS ? { why: "its time with the speakers ran out" } : { ms };
+    };
+    let stopped: string | undefined;
+
     for (const { speaker, next, added } of listChanges) {
-      try {
-        await adapter.setSpeakerAudioList(speaker.id, next);
-        report.assigned++;
-        // The download starts now, not when this pass started.
+      const go = cutShort();
+      if ("why" in go) {
+        stopped = go.why;
+        break;
+      }
+      // The download starts now, not when this pass started.
+      const downloading = () => {
         for (const c of keep) if (added.includes(c.ringtoneId)) c.assignedAt = Date.now();
+      };
+      try {
+        await adapter.setSpeakerAudioList(speaker.id, next, go.ms);
+        report.assigned++;
+        downloading();
       } catch (err) {
+        // Cut off or dropped on the way, Protect may have made the change all
+        // the same: the speaker is given its minute unless nothing was sent.
+        if (!isPreTransmission(err)) downloading();
         report.errors.push(`could not update ${speaker.name ?? speaker.id}: ${errorDetail(err)}`);
       }
     }
@@ -404,23 +452,33 @@ export async function syncStoredCopies(
     // 4. Take the stale files out of Protect (which also takes them off any
     //    speaker's list). One that will not go stays on record and is tried
     //    again next pass.
-    for (const id of deletions) {
+    for (const id of stopped ? [] : deletions) {
+      const go = cutShort();
+      if ("why" in go) {
+        stopped = go.why;
+        break;
+      }
       try {
-        await adapter.deleteRingtone(id);
+        await adapter.deleteRingtone(id, go.ms);
         report.removed++;
-        staleIds.delete(id);
+        deleted.add(id);
       } catch (err) {
         report.errors.push(`could not remove ${id}: ${errorDetail(err)}`);
       }
     }
+    if (stopped) {
+      report.busy = true;
+      report.reason = stopped;
+    }
   }
 
-  // Copies whose files could not be removed stay on record, so they are not
-  // forgotten in Protect.
-  const undeleted = copies.filter(
-    (c) => !keep.includes(c) && [c.ringtoneId, ...c.siblingIds].some((id) => staleIds.has(id) && present.has(id)),
+  // A record stays for as long as a file only it names is still in Protect, so
+  // nothing the console uploaded is forgotten there. The copies in use come
+  // first: a bell looks its sound up from the front.
+  const leftovers = [...copies.filter((c) => !keep.includes(c)), ...remnants].filter((c) =>
+    [c.ringtoneId, ...c.siblingIds].some((id) => present.has(id) && !deleted.has(id) && !kept.has(id)),
   );
-  setSetting(COPIES_SETTING, [...keep, ...undeleted]);
+  setSetting(COPIES_SETTING, [...keep, ...leftovers]);
   return report;
 }
 
