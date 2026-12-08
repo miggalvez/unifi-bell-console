@@ -46,6 +46,33 @@ beforeEach(() => {
   fetchMock.mockReset();
 });
 
+describe("WebRTC speaker release", () => {
+  it.each([200, 500])("checks the response to the speaker-specific stop (HTTP %i)", async status => {
+    const path = "/proxy/protect/api/speakers/test%2Froom/stop-stream";
+    const calls = protect({ [`POST ${path}`]: [{ status }] });
+    const controller = new AbortController();
+    const stopping = new PrivateSession("u", "p").stopSpeakerStream("test/room", controller.signal);
+    if (status === 200) await stopping;
+    else await expect(stopping).rejects.toThrow("HTTP 500");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ path, method: "POST", signal: controller.signal });
+  });
+
+  it("cannot send a stale stop after a slow login outlives its deadline", async () => {
+    const login = Promise.withResolvers<Response>();
+    fetchMock.mockReturnValueOnce(login.promise);
+    const controller = new AbortController();
+    const session = new PrivateSession("u", "p");
+    const stopping = session.stopSpeakerStream(SPEAKER, controller.signal);
+    controller.abort(new Error("expired"));
+    await expect(stopping).rejects.toThrow("expired");
+    login.resolve(new Response("{}", { headers: { "set-cookie": "TOKEN=test" } }));
+    await session.authHeaders();
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("PrivateSession — sounds stored on the speakers", () => {
   it("tells one speaker to play a stored sound once, with a limit on the wait", async () => {
     const calls = protect({ [`POST ${PLAY}`]: [{ status: 200, body: "{}" }] });

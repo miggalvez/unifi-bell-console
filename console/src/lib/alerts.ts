@@ -9,7 +9,7 @@
  * own supervision and power. This is for announcements where repetition helps.
  */
 import { and, eq } from "drizzle-orm";
-import { db, schema } from "@/lib/db/client";
+import { db, schema, sqlite } from "@/lib/db/client";
 import { getSettingNumber, getSystemState, updateSystemState } from "@/lib/state";
 import { writeAudit } from "@/lib/audit";
 import { TALKBACK_RECOVERY_MS, estimateDurationMs, forceClaimSpeaker, releaseSpeaker } from "@/lib/speaker-lock";
@@ -19,10 +19,13 @@ import {
   executeClaimedRun,
   audioPathForCue,
   audioPathsForCue,
+  describeBridged,
+  handoffToEmergency,
   describeDirect,
   describeShortfall,
   directHostsFor,
 } from "@/lib/scheduler/executor";
+import { alertKey, onceActive, recordRepeatEnd, reportStreamTrouble } from "@/lib/scheduler/priority";
 import { env } from "@/env";
 import { localDateTimeParts } from "@/lib/scheduler/time";
 import { resolveTargetMacs } from "@/lib/zones";
@@ -119,24 +122,29 @@ export function startAlert(opts: {
 }
 
 export function stopAlert(userId: number | null, reason: "manual" | "expired" = "manual"): void {
-  const s = getSystemState();
-  if (s.alertCueId === null) return;
-  updateSystemState({
-    alertCueId: null,
-    alertStartedAt: null,
-    alertStartedBy: null,
-    alertRepeatSeconds: null,
-    alertUntil: null,
-    alertLastPlayedAt: null,
-  });
-  writeAudit({
-    userId,
-    action: reason === "expired" ? "alert.auto_stop" : "alert.stop",
-    targetType: "cue",
-    targetId: s.alertCueId,
-    isEmergency: true,
-    detail: { reason },
-  });
+  const clear = () => {
+    const s = getSystemState();
+    if (s.alertCueId === null) return;
+    updateSystemState({
+      alertCueId: null,
+      alertStartedAt: null,
+      alertStartedBy: null,
+      alertRepeatSeconds: null,
+      alertUntil: null,
+      alertLastPlayedAt: null,
+    });
+    if (env.talkbackRtc) recordRepeatEnd(s, reason === "expired" && (s.alertUntil ?? 0) <= Date.now());
+    writeAudit({
+      userId,
+      action: reason === "expired" ? "alert.auto_stop" : "alert.stop",
+      targetType: "cue",
+      targetId: s.alertCueId,
+      isEmergency: true,
+      detail: { reason },
+    });
+  };
+  if (env.talkbackRtc) sqlite.transaction(clear).immediate();
+  else clear();
 }
 
 /**
@@ -146,6 +154,7 @@ export function stopAlert(userId: number | null, reason: "manual" | "expired" = 
  * says active — the tick then starts a fresh stream for the remainder.
  */
 let alertStream: Promise<void> | null = null;
+let streamingKey: string | null = null;
 
 /** For tests and shutdown: await the current stream task, if one is running. */
 export function alertStreamSettled(): Promise<void> | null {
@@ -154,6 +163,7 @@ export function alertStreamSettled(): Promise<void> | null {
 
 /** Test hook: forget a stream handle without touching the database. */
 export function _resetAlertStreamForTests(): void {
+  streamingKey = null;
   alertStream = null;
 }
 
@@ -161,9 +171,8 @@ export function _resetAlertStreamForTests(): void {
  * A recorded alert plays as ONE looped talkback session for its whole life:
  * the configured repeat gap is rendered as silence inside the stream, so
  * there is no session-release window between repetitions (per-session floor:
- * ~7s, measured). It also makes Stop alert genuinely immediate — the loop
- * checks its stop predicate every frame, so the speaker falls silent within
- * ~50ms instead of finishing a 20-second announcement nobody wants anymore.
+ * ~7s, measured). Stop prevents further sends. Audio already buffered at
+ * the speaker can still play for a fraction of a second.
  */
 function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: SystemState): void {
   const cueId = cue.id;
@@ -233,7 +242,12 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
       .where(eq(schema.scheduledRuns.id, run.id))
       .run();
 
-  alertStream = (async () => {
+  const key = alertKey(state);
+  streamingKey = key;
+  const release = () => {
+    if (!env.rtcPriority || (alertStream === task && !onceActive())) releaseSpeaker(TALKBACK_RECOVERY_MS);
+  };
+  const task: Promise<void> = (async () => {
     if (ids.length === 0) throw new Error("no target speakers known");
     // An emergency seizes the speaker for its whole life; nothing queues behind it.
     forceClaimSpeaker(until - Date.now() + TALKBACK_RECOVERY_MS);
@@ -241,8 +255,12 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
       files: paths,
       gapSeconds,
       until,
-      shouldStop: () => !stillThisAlert(),
+      shouldStop: () => !stillThisAlert() || (env.rtcPriority && onceActive(key)),
+      override: true,
+      handoffPending: (id) => (!stillThisAlert() || onceActive(key)) && handoffToEmergency(id),
+      onTrouble: env.talkbackRtcLoops ? reportStreamTrouble(run.id) : undefined,
       directHosts: directHostsFor(ids, env.talkbackDirectLoops),
+      rtc: env.talkbackRtcLoops,
     });
     // An alert that reached only some rooms names the rest, so someone can go
     // and tell them in person.
@@ -251,6 +269,7 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
       (r.missed.length > 0 ? `${describeShortfall(r.missed, ids.length)} — ` : "") +
         `sounded ${r.cycles}× as one continuous stream` +
         describeDirect(r.direct, ids.length) +
+        describeBridged(r, ids.length) +
         (r.reconnects > 0 ? ` (${r.reconnects} reconnect${r.reconnects > 1 ? "s" : ""})` : "") +
         (r.ended === "stopped" ? " — stopped" : ""),
     );
@@ -262,17 +281,21 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
       isEmergency: true,
       detail: { cue: cue.name, cycles: r.cycles, reconnects: r.reconnects, ended: r.ended },
     });
-    releaseSpeaker(TALKBACK_RECOVERY_MS);
+    release();
   })()
     .catch((err: unknown) => {
       finishRun("FAILED", ((err as Error).message ?? "stream failed").slice(0, 300));
-      releaseSpeaker(TALKBACK_RECOVERY_MS);
+      release();
       // Deliberately do NOT stop the alert: an emergency must keep trying.
       // The next tick sees no live stream and starts a fresh one.
     })
     .finally(() => {
-      alertStream = null;
+      if (alertStream === task) {
+        alertStream = null;
+        streamingKey = null;
+      }
     });
+  alertStream = task;
 }
 
 type SystemState = ReturnType<typeof getSystemState>;
@@ -287,6 +310,7 @@ export async function tickAlert(
 ): Promise<"idle" | "played" | "waiting" | "expired"> {
   const s = getSystemState();
   if (s.alertCueId === null) return "idle";
+  if (env.rtcPriority && onceActive()) return "waiting";
 
   if ((s.alertUntil ?? 0) <= now) {
     stopAlert(null, "expired");
@@ -304,17 +328,20 @@ export async function tickAlert(
   // in-stream — instead of one session per repetition. "waiting" here means
   // the stream task is alive and sounding.
   if (isTalkback(cue.deliveryMethod)) {
-    if (alertStream) return "waiting";
-    // Fresh start, or a worker restart / failed stream: finalize anything the
-    // previous worker left mid-flight, then stream the remainder.
-    db.update(schema.scheduledRuns)
-      .set({
-        status: "DELIVERY_UNCERTAIN",
-        executedAt: now,
-        resultMessage: "the worker restarted while this stream was playing",
-      })
-      .where(and(eq(schema.scheduledRuns.source, "EMERGENCY"), eq(schema.scheduledRuns.status, "EXECUTING")))
-      .run();
+    const key = alertKey(s, now);
+    if (alertStream && (!env.talkbackRtcLoops || streamingKey === key)) return "waiting";
+    if (!env.rtcPriority) {
+      // Fresh start, or a worker restart / failed stream: finalize anything the
+      // previous worker left mid-flight, then stream the remainder.
+      db.update(schema.scheduledRuns)
+        .set({
+          status: "DELIVERY_UNCERTAIN",
+          executedAt: now,
+          resultMessage: "the worker restarted while this stream was playing",
+        })
+        .where(and(eq(schema.scheduledRuns.source, "EMERGENCY"), eq(schema.scheduledRuns.status, "EXECUTING")))
+        .run();
+    }
     startAlertStream(cue, s);
     return "played";
   }

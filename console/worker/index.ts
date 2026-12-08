@@ -13,6 +13,8 @@ import { claimNextDueRun } from "@/lib/scheduler/claim";
 import { executeClaimedRun } from "@/lib/scheduler/executor";
 import { materialize } from "@/lib/scheduler/materializer";
 import { tickAlert } from "@/lib/alerts";
+import { env } from "@/env";
+import { priorityPoll, recoverWorkerRecordings } from "@/lib/scheduler/priority-poll";
 import { tickDrill } from "@/lib/drills";
 import { getSystemState, updateSystemState } from "@/lib/state";
 import { reconcileFobAlarms } from "@/lib/fobs/provision";
@@ -55,6 +57,14 @@ async function main(): Promise<void> {
 
   const m = materialize();
   log(`materialized schedule through ${m.horizonEnd} (${m.inserted} runs)`);
+
+  if (env.rtcPriority) {
+    recoverWorkerRecordings(startedAt);
+    const poll = priorityPoll(realAdapter);
+    setInterval(() => {
+      try { poll(); } catch (err) { console.error("[worker] priority playback", err); }
+    }, 50);
+  }
 
   // Claim loop — sequential; drains all due runs before sleeping. A repeating
   // emergency alert is checked on the same tick so it survives browser and

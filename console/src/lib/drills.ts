@@ -37,14 +37,16 @@ import {
 import { TalkbackError, streamLoopToSpeakers } from "@/lib/protect/talkback";
 import {
   executeClaimedRun,
-  audioPathForCue,
   audioPathsForCue,
+  describeBridged,
+  handoffToEmergency,
   describeDirect,
   describeShortfall,
   directHostsFor,
   wasPlayed,
 } from "@/lib/scheduler/executor";
 import { isTalkback } from "@/lib/delivery";
+import { emergencyPending, reportStreamTrouble } from "@/lib/scheduler/priority";
 import { env } from "@/env";
 import { localDateTimeParts } from "@/lib/scheduler/time";
 import { resolveTargetMacs } from "@/lib/zones";
@@ -513,10 +515,14 @@ function startPhaseStream(
     }
     const r = await streamLoopToSpeakers(ids, {
       files: [...tagPaths, ...soundPaths],
+      rejoinAtCycleStart: true,
       gapSeconds: 0,
       until: endsAt,
-      shouldStop: () => !stillThisPhase(),
+      shouldStop: () => !stillThisPhase() || (env.rtcPriority && emergencyPending()),
+      handoffPending: (id) => handoffToEmergency(id),
+      onTrouble: env.talkbackRtcLoops ? reportStreamTrouble(run.id) : undefined,
       directHosts: directHostsFor(ids, env.talkbackDirectLoops),
+      rtc: env.talkbackRtcLoops,
     });
     // Rule 1 holds inside the loop too: zero completed cycles on a stream that
     // ran to its deadline means the announcement never made it out.
@@ -530,6 +536,7 @@ function startPhaseStream(
       (r.missed.length > 0 ? `${describeShortfall(r.missed, ids.length)} — ` : "") +
         `sounded ${r.cycles}× as one continuous stream` +
         describeDirect(r.direct, ids.length) +
+        describeBridged(r, ids.length) +
         (r.reconnects > 0 ? ` (${r.reconnects} reconnect${r.reconnects > 1 ? "s" : ""})` : "") +
         (r.ended === "stopped" ? " — stopped" : ""),
     );
@@ -540,14 +547,14 @@ function startPhaseStream(
       targetId: run.id,
       detail: { cue: cue.name, cycles: r.cycles, reconnects: r.reconnects, ended: r.ended },
     });
-    releaseSpeaker(TALKBACK_RECOVERY_MS);
+    if (!env.rtcPriority || !emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
     if (r.ended === "until" && stillThisPhase()) {
       advancePastStep(getSystemState().drillStepIndex ?? 0, Date.now());
     }
   })()
     .catch((err: unknown) => {
       finishRun("FAILED", ((err as Error).message ?? "stream failed").slice(0, 300));
-      releaseSpeaker(TALKBACK_RECOVERY_MS);
+      if (!env.rtcPriority || !emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
       if (stillThisPhase()) {
         stopDrill(
           null,
@@ -589,7 +596,7 @@ export async function tickDrill(adapter: ProtectAdapter, now = Date.now()): Prom
     return "aborted";
   }
 
-  let idx = s.drillStepIndex ?? 0;
+  const idx = s.drillStepIndex ?? 0;
   if (idx >= steps.length) {
     finishDrill(sequenceId, s.drillStartedBy);
     return "finished";

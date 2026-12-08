@@ -8,8 +8,9 @@
  * been transmitted. Anything ambiguous becomes DELIVERY_UNCERTAIN and is never
  * retried automatically — the UI offers a manual re-trigger instead.
  */
+import { isTalkback } from "@/lib/delivery";
 import { isIPv4 } from "node:net";
-import { asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull } from "drizzle-orm";
 import { env } from "@/env";
 import { db, schema } from "@/lib/db/client";
 import { writeAudit } from "@/lib/audit";
@@ -25,10 +26,13 @@ import {
   releaseSpeaker,
 } from "@/lib/speaker-lock";
 import { streamToSpeakers, TalkbackError, type SpeakerShortfall } from "@/lib/protect/talkback";
+import { getPrivateSession } from "@/lib/protect/private";
 import { coerceTone } from "@/lib/protect/tones";
 import { errorDetail, isPreTransmission } from "@/lib/protect/errors";
 import { planStoredPlay, playStored, summarizeStored } from "@/lib/stored-playback";
 import { audioPath } from "@/lib/audio";
+import { getSystemState } from "@/lib/state";
+import { alertKey, beginOnce, deliveryInterrupted, emergencyPending, endOnce, incomingOnce } from "./priority";
 
 export type RunRow = typeof schema.scheduledRuns.$inferSelect;
 export type RunStatus = RunRow["status"];
@@ -107,6 +111,11 @@ function resolveRunMacs(run: RunRow): string[] {
   return resolveTargetMacs(zoneId);
 }
 
+async function prepareSpeakers(ids: string[]) {
+  const { prepareOtherSpeakerUse } = await import("@/lib/protect/speaker-stream");
+  await Promise.all(ids.map(id => prepareOtherSpeakerUse(id, getPrivateSession())));
+}
+
 async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<ExecOutcome> {
   if (run.deliveryMethod === "PROTECT_WEBHOOK") {
     if (!run.webhookId) return { status: "FAILED", message: "cue has no webhook ID" };
@@ -147,9 +156,18 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
     // storage, when that is switched on and every check passes (see
     // stored-playback.ts). Anything else — and any doubt — is streamed, with
     // the reason added to the Activity line when there is one worth reading.
+    const emergency = run.source === "EMERGENCY";
+    const interrupted = env.rtcPriority && (!emergency || env.talkbackRtc)
+      ? deliveryInterrupted(run.id, emergency) : undefined;
+    if (interrupted?.()) return { status: "FAILED", message: "stood down for an emergency" };
     let note: string | null = null;
     const plan = await planStoredPlay(adapter, run, ids);
+    if (interrupted?.()) return { status: "FAILED", message: "stood down for an emergency" };
     if (plan.use) {
+      if (env.rtcPriority) {
+        await prepareSpeakers(plan.targets);
+        if (interrupted?.()) return { status: "FAILED", message: "stood down for an emergency" };
+      }
       const t0 = performance.now();
       const stored = summarizeStored(await playStored(adapter, plan.ringtoneId, plan.targets), plan.offline);
       if (stored.status !== "FALLBACK") {
@@ -172,7 +190,7 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
     } else {
       note = plan.note;
     }
-    const streamed = await streamRecording(run, files, ids);
+    const streamed = await streamRecording(run, files, ids, interrupted);
     return note ? { ...streamed, message: [streamed.message, note].filter(Boolean).join(" — ") } : streamed;
   }
 
@@ -180,6 +198,7 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
   if (!run.ttsText) return { status: "FAILED", message: "cue has no TTS text" };
   const macs = resolveRunMacs(run);
   if (macs.length === 0) return { status: "FAILED", message: "no target speakers known" };
+  if (env.rtcPriority) await prepareSpeakers(speakerIdsForMacs(macs));
   const tone = coerceTone(run.ttsTone);
   const r = await attemptWithRetry(() => adapter.speak(run.ttsText!, macs, tone));
   if (!r.ok) {
@@ -201,7 +220,7 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
 }
 
 /** Streams a recording to the speakers over talkback — the path every recording took before stored playback. */
-async function streamRecording(run: RunRow, files: string[] | undefined, ids: string[]): Promise<ExecOutcome> {
+async function streamRecording(run: RunRow, files: string[] | undefined, ids: string[], interrupted?: () => boolean): Promise<ExecOutcome> {
   const t0 = performance.now();
   // A speaker that is still tearing down the previous talkback session drops
   // the next one before a byte goes out. That is intermittent, and provably
@@ -209,12 +228,21 @@ async function streamRecording(run: RunRow, files: string[] | undefined, ids: st
   // safe to try again rather than report a silence nobody asked for.
   let lastErr: unknown;
   for (let attempt = 1; attempt <= TALKBACK_ATTEMPTS; attempt++) {
+    if (interrupted?.()) return { status: "FAILED", message: "superseded before playback" };
     try {
       const r = await streamToSpeakers(ids, {
         ...(files ? { files } : { file: run.audioPath! }),
         directHosts: directHostsFor(ids),
+        rtc: env.talkbackRtc,
+        override: run.source === "EMERGENCY",
+        shouldStop: interrupted,
+        handoffPending: (id) => handoffToEmergency(id, run.id),
       });
       const total = r.sent.reduce((a, b) => a + b, 0);
+      if (r.interrupted) return {
+        status: total ? "PARTIAL" : "FAILED",
+        message: `interrupted by a priority change after ${r.sent.join("/")} of ${r.frames} frames`,
+      };
       if (total === 0) return { status: "FAILED", message: "no audio frames transmitted" };
       const retried =
         (attempt > 1 ? ` — after ${attempt - 1} retry` : "") + (r.late.length > 0 ? ` — ${describeLate(r.late)}` : "");
@@ -228,6 +256,7 @@ async function streamRecording(run: RunRow, files: string[] | undefined, ids: st
           message:
             `${describeShortfall(r.missed, ids.length)} — streamed ${r.sent.join("/")} of ${r.frames} frames` +
             describeDirect(r.direct, ids.length) +
+            describeBridged(r, ids.length) +
             retried,
         };
       }
@@ -238,6 +267,7 @@ async function streamRecording(run: RunRow, files: string[] | undefined, ids: st
         latencyMs: performance.now() - t0,
         message:
           `streamed ${r.sent.join("/")} frames${describeDirect(r.direct, ids.length)}` +
+          describeBridged(r, ids.length) +
           " (no delivery confirmation available)" +
           retried,
       };
@@ -359,10 +389,37 @@ export function directHostsFor(ids: string[], enabled = env.talkbackDirect): Map
   return hosts.size > 0 ? hosts : undefined;
 }
 
+/** Keep a channel only for a recorded successor that can use it in this room. */
+export function handoffToEmergency(speakerId?: string, currentRunId?: number): boolean {
+  const targets = incomingOnce(currentRunId);
+  if (targets) return speakerId ? targets.has(speakerId) : targets.size > 0;
+  if (!env.talkbackRtcLoops) return false;
+  const state = getSystemState();
+  if (!alertKey(state)) return false;
+  const cue = db.select().from(schema.soundCues).where(eq(schema.soundCues.id, state.alertCueId!)).get();
+  if (!cue || !isTalkback(cue.deliveryMethod)) return false;
+  const ids = speakerIdsForMacs(resolveTargetMacs(cue.zoneId));
+  const direct = directHostsFor(ids, env.talkbackDirectLoops);
+  return ids.some(id => (!speakerId || id === speakerId) && !direct?.has(id));
+}
+
 /** Says which way the audio travelled — it decides what a later skip can be blamed on. */
 export function describeDirect(direct: number | undefined, targeted: number): string {
   if (!direct) return "";
   return direct >= targeted ? " directly to the speakers" : ` (${direct} of ${targeted} speakers directly)`;
+}
+
+/**
+ * Says when the audio rode the console's data channel — and, when it was meant
+ * to and could not, that it was relayed through Protect instead and why. A
+ * skip on a delivery that fell back is Protect's pause again, not a new fault.
+ */
+export function describeBridged(r: { bridged?: number; bridgeError?: string }, targeted: number): string {
+  const n = r.bridged ?? 0;
+  const fellBack = r.bridgeError ? ` relayed through Protect instead (${r.bridgeError})` : "";
+  if (n >= targeted && n > 0) return " over the console's data channel";
+  if (n > 0) return ` (${n} of ${targeted} speakers over the console's data channel${fellBack ? `; the rest${fellBack}` : ""})`;
+  return fellBack ? ` — data channel unavailable,${fellBack}` : "";
 }
 
 /** Talkback addresses speakers by Protect id; zones store MACs. */
@@ -418,47 +475,58 @@ export async function executeClaimedRun(adapter: ProtectAdapter, runId: number):
   // Emergencies take the speaker immediately rather than queueing behind a
   // bell or announcement. Everything else waits its turn.
   const isEmergency = run.source === "EMERGENCY";
-  if (isEmergency) forceClaimSpeaker(durationMs);
-
+  const emergencyRecording = env.talkbackRtc && isEmergency && run.deliveryMethod === "PROTECT_TALKBACK_AUDIO";
   let outcome: ExecOutcome;
-  if (!isEmergency && !(await acquireSpeaker(durationMs, maxWaitMs))) {
-    outcome = {
-      status: "FAILED",
-      message: `speaker busy — another cue was still playing after ${maxWaitMs / 1000}s`,
-    };
-  } else {
-    try {
-      outcome = await performDelivery(adapter, run);
-      // The device itself rejects playback while it is still sounding
-      // (Protect answers 5xx). That is not something the lock can override, so
-      // an emergency keeps trying for a few seconds until the speaker frees up.
-      // A 5xx means nothing was played, so retrying cannot double up.
-      // A 5xx means the device refused because it is still sounding — nothing
-      // played, so retrying cannot double up.
-      const retriesWhenBusy = isEmergency || run.source === "DRILL";
-      if (retriesWhenBusy && outcome.status === "FAILED" && (outcome.httpStatus ?? 0) >= 500) {
-        const deadline =
-          Date.now() + (run.source === "DRILL" ? DRILL_BUSY_RETRY_MS : PREEMPT_RETRY_MS);
-        while (Date.now() < deadline) {
-          await sleep(1500);
-          outcome = await performDelivery(adapter, run);
-          if (outcome.status !== "FAILED" || (outcome.httpStatus ?? 0) < 500) break;
+  if (emergencyRecording) {
+    const ids = speakerIdsForMacs(resolveRunMacs(run));
+    const direct = directHostsFor(ids);
+    beginOnce(run.id, ids.filter(id => !direct?.has(id)));
+  }
+  try {
+    if (isEmergency) forceClaimSpeaker(durationMs);
+
+    if (!isEmergency && !(await acquireSpeaker(durationMs, maxWaitMs))) {
+      outcome = {
+        status: "FAILED",
+        message: `speaker busy — another cue was still playing after ${maxWaitMs / 1000}s`,
+      };
+    } else {
+      try {
+        outcome = await performDelivery(adapter, run);
+        // The device itself rejects playback while it is still sounding
+        // (Protect answers 5xx). That is not something the lock can override, so
+        // an emergency keeps trying for a few seconds until the speaker frees up.
+        // A 5xx means the device refused because it is still sounding — nothing
+        // played, so retrying cannot double up.
+        const retriesWhenBusy = isEmergency || run.source === "DRILL";
+        if (retriesWhenBusy && outcome.status === "FAILED" && (outcome.httpStatus ?? 0) >= 500) {
+          const deadline =
+            Date.now() + (run.source === "DRILL" ? DRILL_BUSY_RETRY_MS : PREEMPT_RETRY_MS);
+          while (Date.now() < deadline) {
+            await sleep(1500);
+            outcome = await performDelivery(adapter, run);
+            if (outcome.status !== "FAILED" || (outcome.httpStatus ?? 0) < 500) break;
+          }
         }
+      } catch (err) {
+        outcome = { status: "FAILED", message: errorDetail(err) };
       }
-    } catch (err) {
-      outcome = { status: "FAILED", message: errorDetail(err) };
+      // A failure means nothing is playing; free the speaker immediately. A
+      // partial delivery did play, so it keeps the recovery window like a success.
+      // "Uncertain" from stored playback is the exception: some rooms are ringing.
+      if (!wasPlayed(outcome.status) && !outcome.stillSounding) {
+        if (!env.rtcPriority || !emergencyPending()) releaseSpeaker();
+      }
+      // A stored bell has only just begun when its answers are in — and the last
+      // speaker to answer (a second try, a slow one) begins last. Its whole
+      // length, then the recovery window, are counted from here.
+      else if (outcome.stillSounding) holdSpeakerFor(playMs + TALKBACK_RECOVERY_MS);
+      // A recording's recovery window is counted from when it actually ended,
+      // not from when the estimate said it would.
+      else if (run.deliveryMethod === "PROTECT_TALKBACK_AUDIO") holdSpeakerFor(TALKBACK_RECOVERY_MS);
     }
-    // A failure means nothing is playing; free the speaker immediately. A
-    // partial delivery did play, so it keeps the recovery window like a success.
-    // "Uncertain" from stored playback is the exception: some rooms are ringing.
-    if (!wasPlayed(outcome.status) && !outcome.stillSounding) releaseSpeaker();
-    // A stored bell has only just begun when its answers are in — and the last
-    // speaker to answer (a second try, a slow one) begins last. Its whole
-    // length, then the recovery window, are counted from here.
-    else if (outcome.stillSounding) holdSpeakerFor(playMs + TALKBACK_RECOVERY_MS);
-    // A recording's recovery window is counted from when it actually ended,
-    // not from when the estimate said it would.
-    else if (run.deliveryMethod === "PROTECT_TALKBACK_AUDIO") holdSpeakerFor(TALKBACK_RECOVERY_MS);
+  } finally {
+    if (emergencyRecording) endOnce(run.id);
   }
 
   db.update(schema.scheduledRuns)
@@ -497,10 +565,56 @@ export interface ManualTrigger {
   localTime: string;
 }
 
-/**
- * Manual/emergency path — runs in the web process so a dead worker can never
- * block a human-initiated bell. Inserts the run pre-CLAIMED and executes inline.
- */
+// Web and worker share SQLite, but only one process can own a live channel.
+// Offer a recording briefly to the worker. Both sides must win the same
+// conditional update before starting it. Once accepted, never replay on a
+// lost response. A stale offer is never eligible for a later worker restart.
+const OFFER_MS = 600;
+const offered = "Waiting for the playback worker";
+export const WORKER_PLAYING = "Playback worker accepted the recording";
+const runs = schema.scheduledRuns;
+const available = () => and(eq(runs.status, "CLAIMED"), isNull(runs.claimedAt),
+  eq(runs.deliveryMethod, "PROTECT_TALKBACK_AUDIO"), eq(runs.resultMessage, offered));
+
+function takeOffer(id: number, worker: boolean): boolean {
+  const now = Date.now();
+  return db.update(runs).set({ claimedAt: now, resultMessage: worker ? WORKER_PLAYING : null })
+    .where(and(eq(runs.id, id), available(), worker ? gte(runs.createdAt, now - OFFER_MS) : undefined))
+    .run().changes === 1;
+}
+
+export function acceptManualRecordings(adapter: ProtectAdapter, onEmergency: () => void): void {
+  const pending = db.select({ id: runs.id, source: runs.source }).from(runs)
+    .where(and(available(), gte(runs.createdAt, Date.now() - OFFER_MS))).orderBy(asc(runs.id)).all();
+  for (const row of pending) {
+    if (!takeOffer(row.id, true)) continue;
+    if (row.source === "EMERGENCY") onEmergency();
+    void executeClaimedRun(adapter, row.id).catch((err) => {
+      db.update(runs).set({ status: "DELIVERY_UNCERTAIN", executedAt: Date.now(), resultMessage: errorDetail(err) })
+        .where(eq(runs.id, row.id)).run();
+    });
+  }
+}
+
+async function awaitManualRecording(adapter: ProtectAdapter, id: number): Promise<ExecOutcome> {
+  const deadline = Date.now() + OFFER_MS;
+  for (;;) {
+    const row = db.select().from(runs).where(eq(runs.id, id)).get();
+    if (!row) return { status: "DELIVERY_UNCERTAIN", message: "playback record missing" };
+    if (row.status !== "CLAIMED" && row.status !== "EXECUTING") {
+      return { status: row.status, message: row.resultMessage ?? undefined,
+        httpStatus: row.httpStatus ?? undefined, latencyMs: row.latencyMs ?? undefined };
+    }
+    if (row.claimedAt === null && Date.now() >= deadline && takeOffer(id, false)) {
+      return executeClaimedRun(adapter, id);
+    }
+    if (row.claimedAt !== null && Date.now() - Math.max(getSystemState().workerHeartbeatAt ?? 0, row.claimedAt) > 20_000) {
+      return { status: "DELIVERY_UNCERTAIN", message: "worker stopped responding after accepting playback" };
+    }
+    await sleep(row.claimedAt === null ? 25 : 100);
+  }
+}
+
 export async function triggerManualRun(adapter: ProtectAdapter, t: ManualTrigger): Promise<{ runId: number; outcome: ExecOutcome }> {
   const now = Date.now();
   const base = {
@@ -565,7 +679,9 @@ export async function triggerManualRun(adapter: ProtectAdapter, t: ManualTrigger
           targetMacs: JSON.stringify(t.adhoc!.targetMacs),
         };
 
-  const inserted = db.insert(schema.scheduledRuns).values(values).returning({ id: schema.scheduledRuns.id }).get();
-  const outcome = await executeClaimedRun(adapter, inserted.id);
+  const offer = env.talkbackRtc && values.deliveryMethod === "PROTECT_TALKBACK_AUDIO";
+  const inserted = db.insert(runs).values(offer ? { ...values, claimedAt: null, resultMessage: offered } : values)
+    .returning({ id: runs.id }).get();
+  const outcome = offer ? await awaitManualRecording(adapter, inserted.id) : await executeClaimedRun(adapter, inserted.id);
   return { runId: inserted.id, outcome };
 }

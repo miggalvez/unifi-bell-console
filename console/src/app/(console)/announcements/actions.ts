@@ -82,8 +82,8 @@ export async function stopEmergencyAlert(): Promise<SpeakResult> {
 }
 
 /**
- * Emergency cues: separate permission, bypasses pause by construction (runs
- * in the web process with source EMERGENCY). The press-and-hold UI is only
+ * Emergency cues require separate permission and bypass pause through
+ * source EMERGENCY. The press-and-hold UI is only
  * friction — this server-side check is the authorization.
  */
 export async function triggerEmergencyCue(id: number): Promise<SpeakResult> {

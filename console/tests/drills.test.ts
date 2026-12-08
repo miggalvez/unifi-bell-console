@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
 import { db, schema } from "@/lib/db/client";
-import { updateSystemState, setSetting } from "@/lib/state";
+import { getSystemState, updateSystemState, setSetting } from "@/lib/state";
 import { startAlert } from "@/lib/alerts";
 import {
   DEFAULT_PREAMBLE_CUE_NAME,
@@ -39,8 +39,8 @@ vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 // ffmpeg. Stub that one seam so the drill logic itself is what is under test.
 vi.mock("@/lib/protect/talkback", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/protect/talkback")>()),
-  streamToSpeakers: vi.fn(async (ids: string[]) => ({ frames: 120, sent: ids.map(() => 120), missed: [], late: [], direct: 0 })),
-  streamLoopToSpeakers: vi.fn(async () => ({ cycles: 5, frames: 500, reconnects: 0, ended: "until" as const, missed: [], direct: 0 })),
+  streamToSpeakers: vi.fn(async (ids: string[]) => ({ frames: 120, sent: ids.map(() => 120), missed: [], late: [], direct: 0, bridged: 0 })),
+  streamLoopToSpeakers: vi.fn(async () => ({ cycles: 5, frames: 500, reconnects: 0, ended: "until" as const, missed: [], direct: 0, bridged: 0 })),
 }));
 
 const fakeAdapter = (): ProtectAdapter => fakeProtectAdapter();
@@ -762,7 +762,7 @@ describe("a repeating recorded phase streams continuously", () => {
   it("plays the whole phase as ONE looped session, then advances", async () => {
     const mock = await loopMock();
     mock.mockClear();
-    mock.mockImplementation(async () => ({ cycles: 9, frames: 900, reconnects: 0, ended: "until" as const, missed: [], direct: 0 }));
+    mock.mockImplementation(async () => ({ cycles: 9, frames: 900, reconnects: 0, ended: "until" as const, missed: [], direct: 0, bridged: 0 }));
 
     const recTag = seedRecordedCue("Loop tag");
     setSetting("drillPreambleCueId", recTag);
@@ -783,6 +783,7 @@ describe("a repeating recorded phase streams continuously", () => {
     expect(opts.files[0]).toContain("Loop tag");
     expect(opts.files[1]).toContain("Loop alert");
     expect(opts.gapSeconds).toBe(0);
+    expect(opts).toHaveProperty("rejoinAtCycleStart", true);
 
     // The run records the whole phase, and the drill advanced past it.
     const run = db.select().from(schema.scheduledRuns).all().at(-1)!;
@@ -792,6 +793,35 @@ describe("a repeating recorded phase streams continuously", () => {
     expect(readDrillState().stepIndex).toBe(1);
 
     setSetting("drillPreambleCueId", null);
+  });
+
+  it.each(["success", "failure"])("preserves a pending emergency's claim on drill %s", async outcome => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC_LOOPS", "true");
+    try {
+      const mock = await loopMock();
+      const finish = Promise.withResolvers<unknown>();
+      let shouldStop: (() => boolean) | undefined;
+      mock.mockImplementationOnce((_ids: string[], opts: { shouldStop: () => boolean }) => {
+        shouldStop = opts.shouldStop;
+        return finish.promise;
+      });
+      setSetting("drillPreambleCueId", seedRecordedCue(`Test preamble ${outcome}`));
+      startDrill({ sequenceId: seedSequence([{ kind: "PLAY", cueId: seedRecordedCue(`Practice ${outcome}`), repeatForSeconds: 240 }]), userId });
+      expect(await tickDrill(fakeAdapter())).toBe("played");
+      await vi.waitFor(() => expect(shouldStop).toBeDefined());
+      expect(shouldStop!()).toBe(false);
+      startAlert({ cueId: alertCueId, userId });
+      const emergencyClaim = Date.now() + 60_000;
+      updateSystemState({ speakerBusyUntil: emergencyClaim });
+      expect(shouldStop!()).toBe(true);
+      if (outcome === "failure") finish.reject(new Error("simulated disconnect"));
+      else finish.resolve({ cycles: 1, frames: 10, reconnects: 0, ended: "stopped", missed: [], direct: 0, bridged: 1 });
+      await drillStreamSettled();
+      expect(getSystemState().speakerBusyUntil).toBe(emergencyClaim);
+    } finally {
+      vi.unstubAllEnvs();
+      setSetting("drillPreambleCueId", null);
+    }
   });
 
   it("Stop drill flips the stream's stop predicate within a frame", async () => {
@@ -821,7 +851,7 @@ describe("a repeating recorded phase streams continuously", () => {
     stopDrill(userId);
     expect(captured!.shouldStop()).toBe(true); // the frame loop sees this within ~43ms
 
-    finish({ cycles: 1, frames: 100, reconnects: 0, ended: "stopped", missed: [], direct: 0 });
+    finish({ cycles: 1, frames: 100, reconnects: 0, ended: "stopped", missed: [], direct: 0, bridged: 0 });
     await drillStreamSettled();
     setSetting("drillPreambleCueId", null);
   });
@@ -829,7 +859,7 @@ describe("a repeating recorded phase streams continuously", () => {
   it("resumes the stream after a worker restart mid-phase", async () => {
     const mock = await loopMock();
     mock.mockClear();
-    mock.mockImplementation(async () => ({ cycles: 3, frames: 300, reconnects: 0, ended: "until" as const, missed: [], direct: 0 }));
+    mock.mockImplementation(async () => ({ cycles: 3, frames: 300, reconnects: 0, ended: "until" as const, missed: [], direct: 0, bridged: 0 }));
 
     const recTag = seedRecordedCue("Resume tag");
     setSetting("drillPreambleCueId", recTag);
@@ -1016,7 +1046,7 @@ describe("a speaker that misses part of a drill does not end it", () => {
     frames: 120,
     sent: ids.map((id) => (id === gymId ? 0 : 120)),
     missed: [{ speakerId: gymId, partial: false, error: "talkback WS rejected: HTTP 500" }],
-    late: [], direct: 0,
+    late: [], direct: 0, bridged: 0,
   });
 
   const aborts = () =>

@@ -247,7 +247,7 @@ describe("talkback runs that reach only some speakers", () => {
   }
 
   it("all speakers: plain SUCCESS, as before", async () => {
-    streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0 }));
+    streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0, bridged: 0 }));
     const id = talkbackRun([hall, office]);
     const outcome = await executeClaimedRun(fakeAdapter({}), id);
     expect(outcome.status).toBe("SUCCESS");
@@ -268,7 +268,7 @@ describe("talkback runs that reach only some speakers", () => {
     it("hands the fan-out each speaker's address and says the audio went direct", async () => {
       db.update(schema.speakers).set({ host: "10.0.0.1" }).where(eq(schema.speakers.mac, hall)).run();
       db.update(schema.speakers).set({ host: "10.0.0.2" }).where(eq(schema.speakers.mac, office)).run();
-      streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 2 }));
+      streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 2, bridged: 0 }));
       const id = talkbackRun([hall, office]);
       await executeClaimedRun(fakeAdapter({}), id);
       const opts = streamMock.mock.calls[0][1];
@@ -280,7 +280,7 @@ describe("talkback runs that reach only some speakers", () => {
 
     it("leaves out a speaker whose address is unknown, and says how many went direct", async () => {
       db.update(schema.speakers).set({ host: "10.0.0.1" }).where(eq(schema.speakers.mac, hall)).run();
-      streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 1 }));
+      streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 1, bridged: 0 }));
       const id = talkbackRun([hall, office]);
       await executeClaimedRun(fakeAdapter({}), id);
       expect(Object.fromEntries(streamMock.mock.calls[0][1].directHosts ?? [])).toEqual({ [`spk-${hall}`]: "10.0.0.1" });
@@ -292,11 +292,65 @@ describe("talkback runs that reach only some speakers", () => {
 
   it("without the setting, no addresses are passed even when they are known", async () => {
     db.update(schema.speakers).set({ host: "10.0.0.1" }).where(eq(schema.speakers.mac, hall)).run();
-    streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0 }));
+    streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0, bridged: 0 }));
     const id = talkbackRun([hall, office]);
     await executeClaimedRun(fakeAdapter({}), id);
     expect(streamMock.mock.calls[0][1].directHosts).toBeUndefined();
     db.update(schema.speakers).set({ host: null }).run();
+  });
+
+  it("without PROTECT_TALKBACK_RTC the data channel is not asked for", async () => {
+    streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0, bridged: 0 }));
+    const id = talkbackRun([hall, office]);
+    await executeClaimedRun(fakeAdapter({}), id);
+    expect(streamMock.mock.calls[0][1].rtc).toBe(false);
+  });
+
+  describe("with PROTECT_TALKBACK_RTC on", () => {
+    beforeEach(() => {
+      process.env.PROTECT_TALKBACK_RTC = "true";
+    });
+    afterEach(() => {
+      delete process.env.PROTECT_TALKBACK_RTC;
+    });
+
+    it("asks the fan-out for the data channel and says the audio went over it", async () => {
+      streamMock.mockImplementationOnce(async (ids) => ({ frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0, bridged: 2 }));
+      const id = talkbackRun([hall, office]);
+      await executeClaimedRun(fakeAdapter({}), id);
+      expect(streamMock.mock.calls[0][1].rtc).toBe(true);
+      expect(runRow(id).resultMessage).toBe(
+        "streamed 314/314 frames over the console's data channel (no delivery confirmation available)",
+      );
+    });
+
+    it("says so, and why, when the data channel could not be had and the audio was relayed after all", async () => {
+      streamMock.mockImplementationOnce(async (ids) => ({
+        frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0, bridged: 0,
+        bridgeError: "no WebRTC connection to the console within 3s",
+      }));
+      const id = talkbackRun([hall, office]);
+      const outcome = await executeClaimedRun(fakeAdapter({}), id);
+      // Still a delivery: the bell rang, by the older route.
+      expect(outcome.status).toBe("SUCCESS");
+      expect(runRow(id).resultMessage).toBe(
+        "streamed 314/314 frames — data channel unavailable, relayed through Protect instead " +
+          "(no WebRTC connection to the console within 3s) (no delivery confirmation available)",
+      );
+    });
+
+    it("names how many speakers used it when one had to be relayed", async () => {
+      streamMock.mockImplementationOnce(async (ids) => ({
+        frames: 314, sent: ids.map(() => 314), missed: [], late: [], direct: 0, bridged: 1,
+        bridgeError: "the speaker's channel did not open within 2s",
+      }));
+      const id = talkbackRun([hall, office]);
+      await executeClaimedRun(fakeAdapter({}), id);
+      expect(runRow(id).resultMessage).toBe(
+        "streamed 314/314 frames (1 of 2 speakers over the console's data channel; the rest relayed through Protect instead " +
+          "(the speaker's channel did not open within 2s)) (no delivery confirmation available)",
+      );
+    });
   });
 
   it("a speaker that started behind the others is named on an otherwise plain SUCCESS", async () => {
@@ -305,7 +359,7 @@ describe("talkback runs that reach only some speakers", () => {
       sent: ids.map(() => 314),
       missed: [],
       late: [{ speakerId: `spk-${office}`, lateMs: 2140 }],
-      direct: 0,
+      direct: 0, bridged: 0,
     }));
     const id = talkbackRun([hall, office]);
     const outcome = await executeClaimedRun(fakeAdapter({}), id);
@@ -322,7 +376,7 @@ describe("talkback runs that reach only some speakers", () => {
       missed: ids
         .filter((sid) => sid === `spk-${gym}` || sid === `spk-${lab}`)
         .map((speakerId) => ({ speakerId, partial: false, error: "talkback WS rejected: HTTP 500" })),
-      late: [], direct: 0,
+      late: [], direct: 0, bridged: 0,
     }));
     const id = talkbackRun(all);
     const outcome = await executeClaimedRun(fakeAdapter({}), id);
@@ -350,7 +404,7 @@ describe("talkback runs that reach only some speakers", () => {
         { speakerId: `spk-${hall}`, partial: false, error: "talkback WS rejected: HTTP 404" },
         { speakerId: `spk-${office}`, partial: true },
       ],
-      late: [], direct: 0,
+      late: [], direct: 0, bridged: 0,
     }));
     const id = talkbackRun([hall, office]);
     const outcome = await executeClaimedRun(fakeAdapter({}), id);

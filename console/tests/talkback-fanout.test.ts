@@ -142,6 +142,22 @@ function setModes(modes: Record<string, Mode>, openDelay: Record<string, number>
 }
 
 describe("streamToSpeakers reports every speaker's share", () => {
+  it("retains the relay's startup and drain waits after an early refusal", async () => {
+    setModes({ hall: "closes-before-audio" });
+    vi.useFakeTimers();
+    try {
+      let finished = false;
+      const outcome = streamToSpeakers(["hall"], { beeps: 1, rtc: false })
+        .catch(error => error).finally(() => { finished = true; });
+      await vi.advanceTimersByTimeAsync(ARM_MS + 299);
+      expect(finished).toBe(false);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(await outcome).toMatchObject({ transmitted: false, retryable: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("all speakers: everyone got every frame, nothing missed", async () => {
     setModes({ hall: "ok", gym: "ok" });
     const r = await streamToSpeakers(["hall", "gym"], { beeps: 1 });
