@@ -395,3 +395,26 @@ it("finishes the one-time relay recording when the repeat expires with both swit
   expect(sim.relayed).toHaveLength(24);
   expect(sim.attempts).toEqual([]);
 });
+
+it.each(["expired", "manual"] as const)("honors a %s stop from another process during web fallback", async reason => {
+  vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+  db.delete(schema.speakers).run();
+  seedSpeaker("A");
+  const adapter = fakeProtectAdapter();
+  startAlert({ cueId: seedTtsCue(`Repeat before web fallback: ${reason}`), userId });
+  updateSystemState({ alertUntil: Date.now() + 1800 });
+  const once = triggerManualRun(adapter, {
+    source: "EMERGENCY", requestedBy: userId, localDate: "2026-12-08", localTime: "10:00",
+    audioFile: { name: "first", path: "first.mp3" },
+  });
+  // Let the web process claim the request and send the opening frames.
+  await vi.advanceTimersByTimeAsync(1850);
+  expect(sim.trace.length).toBeGreaterThan(0);
+  // A returning worker sees the shared repeat, without the web process's
+  // in-memory Play once marker. Exercise its persisted stop/expiry operation.
+  stopAlert(reason === "expired" ? null : userId, reason);
+  expect(getSystemState().alertCueId).toBeNull();
+  await vi.advanceTimersByTimeAsync(3500);
+  expect((await once).outcome.status).toBe(reason === "expired" ? "SUCCESS" : "PARTIAL");
+  if (reason === "expired") expect(sim.trace).toHaveLength(24);
+});

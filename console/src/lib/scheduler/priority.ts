@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import { db, schema } from "@/lib/db/client";
-import { getSystemState } from "@/lib/state";
+import { getSetting, getSystemState, setSetting, type SystemState } from "@/lib/state";
 
 // The database owns repeating alerts. A Play once emergency temporarily takes
 // the worker's sender, without clearing the operator's repeating alert. Stop
@@ -16,6 +16,13 @@ function alertIdentity(s = getSystemState()) {
   return s.alertCueId === null ? null : `${s.alertCueId}/${s.alertStartedAt}`;
 }
 
+// The web process may own Play once while a returning worker clears the
+// repeat. Keep the identity of the last timeout alongside that clear.
+const lastExpiredRepeat = "rtcLastExpiredRepeat";
+export function recordRepeatEnd(state: SystemState, expired: boolean) {
+  setSetting(lastExpiredRepeat, expired ? alertIdentity(state) : null);
+}
+
 let once: { id: number; key: string | null; targets: Set<string> } | null = null;
 let revision = 0;
 
@@ -27,7 +34,10 @@ export function endOnce(id: number) {
   if (once?.id === id) once = null;
 }
 export function onceActive(key?: string | null) {
-  return once !== null && once.key === (key === undefined ? alertIdentity() : key);
+  if (!once) return false;
+  const current = key === undefined ? alertIdentity() : key;
+  return once.key === current ||
+    (current === null && once.key !== null && once.key === getSetting<string | null>(lastExpiredRepeat, null));
 }
 export function incomingOnce(currentId?: number) {
   return once && once.id !== currentId && onceActive() ? once.targets : null;

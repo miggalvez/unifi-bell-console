@@ -9,7 +9,7 @@
  * own supervision and power. This is for announcements where repetition helps.
  */
 import { and, eq } from "drizzle-orm";
-import { db, schema } from "@/lib/db/client";
+import { db, schema, sqlite } from "@/lib/db/client";
 import { getSettingNumber, getSystemState, updateSystemState } from "@/lib/state";
 import { writeAudit } from "@/lib/audit";
 import { TALKBACK_RECOVERY_MS, estimateDurationMs, forceClaimSpeaker, releaseSpeaker } from "@/lib/speaker-lock";
@@ -25,7 +25,7 @@ import {
   describeShortfall,
   directHostsFor,
 } from "@/lib/scheduler/executor";
-import { alertKey, onceActive, reportStreamTrouble } from "@/lib/scheduler/priority";
+import { alertKey, onceActive, recordRepeatEnd, reportStreamTrouble } from "@/lib/scheduler/priority";
 import { env } from "@/env";
 import { localDateTimeParts } from "@/lib/scheduler/time";
 import { resolveTargetMacs } from "@/lib/zones";
@@ -122,24 +122,29 @@ export function startAlert(opts: {
 }
 
 export function stopAlert(userId: number | null, reason: "manual" | "expired" = "manual"): void {
-  const s = getSystemState();
-  if (s.alertCueId === null) return;
-  updateSystemState({
-    alertCueId: null,
-    alertStartedAt: null,
-    alertStartedBy: null,
-    alertRepeatSeconds: null,
-    alertUntil: null,
-    alertLastPlayedAt: null,
-  });
-  writeAudit({
-    userId,
-    action: reason === "expired" ? "alert.auto_stop" : "alert.stop",
-    targetType: "cue",
-    targetId: s.alertCueId,
-    isEmergency: true,
-    detail: { reason },
-  });
+  const clear = () => {
+    const s = getSystemState();
+    if (s.alertCueId === null) return;
+    updateSystemState({
+      alertCueId: null,
+      alertStartedAt: null,
+      alertStartedBy: null,
+      alertRepeatSeconds: null,
+      alertUntil: null,
+      alertLastPlayedAt: null,
+    });
+    if (env.talkbackRtc) recordRepeatEnd(s, reason === "expired" && (s.alertUntil ?? 0) <= Date.now());
+    writeAudit({
+      userId,
+      action: reason === "expired" ? "alert.auto_stop" : "alert.stop",
+      targetType: "cue",
+      targetId: s.alertCueId,
+      isEmergency: true,
+      detail: { reason },
+    });
+  };
+  if (env.talkbackRtc) sqlite.transaction(clear).immediate();
+  else clear();
 }
 
 /**
