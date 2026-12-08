@@ -8,7 +8,7 @@ import { db, schema } from "@/lib/db/client";
 import type { ProtectAdapter } from "@/lib/protect/adapter";
 import type { PrivateSpeaker, RingtoneFile } from "@/lib/protect/private";
 import { streamToSpeakers } from "@/lib/protect/talkback";
-import { executeClaimedRun } from "@/lib/scheduler/executor";
+import { executeClaimedRun, triggerManualRun } from "@/lib/scheduler/executor";
 import { TALKBACK_RECOVERY_MS } from "@/lib/speaker-lock";
 import { getSystemState, setSetting, updateSystemState } from "@/lib/state";
 import {
@@ -20,7 +20,7 @@ import {
   syncStoredCopies,
   type StoredCopy,
 } from "@/lib/stored-playback";
-import { fakeProtectAdapter, heardEverywhere, insertClaimedRun, seedEvent, seedPlan, seedSpeaker } from "./helpers";
+import { fakeProtectAdapter, heardEverywhere, insertClaimedRun, seedEvent, seedPlan, seedSpeaker, seedUser } from "./helpers";
 
 // Never the real streamer: these tests are about when the stream is used.
 vi.mock("@/lib/protect/talkback", async (importOriginal) => {
@@ -47,6 +47,7 @@ const chime = soundFile("chime.mp3", "an announcement chime");
 
 const hall = "5700A1";
 const office = "5700A2";
+const someone = seedUser();
 seedSpeaker(hall, "Hall");
 seedSpeaker(office, "Office");
 const HALL = `spk-${hall}`;
@@ -498,6 +499,40 @@ describe("an ordinary bell rung from the speakers' own storage", () => {
       expect(adapter.playStoredAudio).not.toHaveBeenCalled();
       expect(runRow(id).resultMessage).toBe(STREAMED);
     });
+  });
+});
+
+describe("playing a past run again from Activity", () => {
+  const again = (id: number) =>
+    ({ source: "MANUAL", requestedBy: someone, copyOf: runRow(id), localDate: "2027-01-01", localTime: "08:05" }) as const;
+
+  it("a bell carries its recording with it, and rings from the stored copy", async () => {
+    const adapter = adapterFor({ listPrivateSpeakers: vi.fn().mockResolvedValue([inProtect(hall), inProtect(office)]) });
+    const first = bellRun();
+    await executeClaimedRun(adapter, first);
+    updateSystemState({ speakerBusyUntil: null }); // the first bell has long finished
+
+    const { runId, outcome } = await triggerManualRun(adapter, again(first));
+    expect(outcome.status).toBe("SUCCESS");
+    expect(runRow(runId)).toMatchObject({
+      audioPath: bell.path,
+      estimatedDurationMs: 8_000,
+      resultMessage: "played from the speakers' own storage — all 2 speakers accepted",
+    });
+    expect(asked(adapter)).toHaveLength(4);
+  });
+
+  it("a spliced announcement carries every part with it", async () => {
+    const adapter = adapterFor({});
+    const parts = JSON.stringify([chime.path, bell.path]);
+    const first = bellRun({ source: "MANUAL", audioPath: null, audioPaths: parts, cueName: "Assembly" });
+    await executeClaimedRun(adapter, first);
+    updateSystemState({ speakerBusyUntil: null });
+
+    const { runId, outcome } = await triggerManualRun(adapter, again(first));
+    expect(outcome.status).toBe("SUCCESS");
+    expect(runRow(runId).audioPaths).toBe(parts);
+    expect(streamMock.mock.calls[1][1]).toMatchObject({ files: [chime.path, bell.path] });
   });
 });
 

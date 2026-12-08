@@ -549,6 +549,11 @@ export async function triggerManualRun(adapter: ProtectAdapter, t: ManualTrigger
           webhookId: t.copyOf.webhookId,
           ttsText: t.copyOf.ttsText,
           ttsTone: t.copyOf.ttsTone,
+          // A recording is its file: without these a re-triggered bell or
+          // announcement had nothing to play.
+          audioPath: t.copyOf.audioPath,
+          audioPaths: t.copyOf.audioPaths,
+          estimatedDurationMs: t.copyOf.estimatedDurationMs,
           targetMacs: t.copyOf.targetMacs,
         }
       : {

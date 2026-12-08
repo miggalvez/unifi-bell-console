@@ -298,7 +298,7 @@ Key facts the .env comments don't cover:
 ## Tests & verification
 
 ```
-npm test                        # 404 unit tests: DST materialization, exactly-once
+npm test                        # 406 unit tests: DST materialization, exactly-once
                                 # claims, no-double-bell executor, speaker lock,
                                 # repeating alerts, drill sequences, TTS voices, auth,
                                 # bells from the speakers' own storage
