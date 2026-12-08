@@ -56,7 +56,7 @@ vi.mock("node:child_process", async () => {
 
 vi.mock("@/lib/protect/private", () => ({
   PrivateSession: class {},
-  getPrivateSession: () => ({ authHeaders: async () => ({ cookie: "TOKEN=x" }), invalidate: () => {} }),
+  getPrivateSession: () => ({ authHeaders: async () => ({ cookie: "TOKEN=x" }), invalidate: () => {}, stopSpeakerStream: async () => {} }),
 }));
 
 vi.mock("ws", async () => {
@@ -143,6 +143,7 @@ vi.mock("@/lib/protect/rtc-bridge", () => ({
   },
 }));
 
+await import("@/lib/protect/speaker-stream");
 const { streamToSpeakers, streamLoopToSpeakers, TalkbackError, BRIDGE_ARM_MS } = await import(
   "@/lib/protect/talkback"
 );

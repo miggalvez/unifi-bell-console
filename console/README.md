@@ -46,7 +46,8 @@ Playback goes through UniFi Protect three ways:
   replacement adds rooms, the sender gives them up to one second from channel
   takeover to join the shared start. Ready rooms begin together. A late room
   starts at the beginning of the announcement after its own connection and
-  startup wait. For a repeating alert, that room then repeats on its own clock.
+  startup wait. For a repeating alert, that room plays the opening announcement
+  in full and joins the group's next repetition.
   The worker keeps a channel for a successor only if it can use WebRTC in
   that room. Play once can finish when the repeat's time limit expires.
   Explicitly stopping or replacing that repeat interrupts the one-time recording.
@@ -62,9 +63,19 @@ Playback goes through UniFi Protect three ways:
   stutter can return. A peer setup failure also suppresses new attempts for
   five minutes. If a channel opens and then refuses audio, the sender retries
   that room once before using the relay. A partially sent one-time recording
-  is never automatically replayed. A repeating stream retries the interrupted
-  cycle from its beginning, including the drill announcement. Activity shows
-  rooms in recovery. A completed send cannot confirm sound in the room.
+  is never automatically replayed. A room that drops mid-alert
+  resumes at the group's current audio frame, including any quiet gap. It hears
+  the next announcement in full. During drills, it reconnects near the next
+  spoken drill label. If setup misses that label and the next is more than two
+  seconds away, it plays one complete labeled announcement and aligns the
+  following repetition. Activity shows rooms in recovery.
+
+  At the end of a WebRTC stream the console closes the channel and posts
+  `stop-stream` to Protect for that speaker. An emergency that takes over the
+  same channel also takes over its eventual release. The web and worker
+  processes coordinate releases per speaker through SQLite. An unanswered
+  release is logged with the speaker ID. Listening and Protect's
+  `stopSinkStream` log entry verify the result at the school.
 
   The bridge is undocumented. After a UniFi OS, Protect or speaker update,
   recheck compatibility. `npx tsx scripts/talkback-rtc.ts` checks signalling
@@ -220,9 +231,9 @@ correctness fix, not an optimisation: a speaker needs ~7s to release a talkback
 session (measured floor in `../phase0/TALKBACK-EXPERIMENT.md`), so anything
 built from per-sounding sessions must either leave that silence between
 soundings or lose the opening of the next one. If the socket dies mid-phase the
-worker reconnects after the release window and replays the interrupted cycle
-from its tag, so a resumed sound is never heard untagged; Activity records the
-phase as one run with its cycle and reconnect counts. A spoken (TTS)
+worker reconnects after the release window. Relay playback restarts at the drill
+tag. WebRTC playback also resumes with a full tag and aligns with the other rooms.
+Activity records the phase as one run with its cycle and reconnect counts. A spoken (TTS)
 announcement cannot enter a talkback stream, so that combination still uses
 separate deliveries with the release gap between them.
 

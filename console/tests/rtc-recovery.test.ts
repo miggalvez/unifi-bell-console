@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const sim = vi.hoisted(() => ({
   mode: "drop" as "drop" | "refuse",
   attempts: [] as string[],
+  stops: [] as string[],
+  stopReply: undefined as Promise<void> | undefined,
   relayed: [] as string[],
   sent: { hall: 0, gym: 0 },
   trace: [] as { id: string; tag: number; index: number; at: number }[],
@@ -22,7 +24,7 @@ vi.mock("node:child_process", async () => {
     spawn(_bin: string, args: string[]) {
       const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
       // 24 synthetic ADTS frames, just over one second of sender time.
-      const tag = args.some(a => a.includes("second")) ? 2 : args.some(a => a.includes("third")) ? 3 : 1;
+      const tag = args.some(a => a.includes("anullsrc")) ? 4 : args.some(a => a.includes("second")) ? 2 : args.some(a => a.includes("third")) ? 3 : 1;
       const frames = Array.from({ length: 24 }, (_, i) => Buffer.from([255, 241, 0, 0, 1, 32, 0, i, tag]));
       setTimeout(() => {
         proc.stdout.emit("data", Buffer.concat(frames));
@@ -35,7 +37,9 @@ vi.mock("node:child_process", async () => {
 
 vi.mock("@/lib/protect/private", () => ({
   PrivateSession: class {},
-  getPrivateSession: () => ({ authHeaders: async () => ({ cookie: "test" }), invalidate() {} }),
+  getPrivateSession: () => ({ authHeaders: async () => ({ cookie: "test" }), invalidate() {},
+    stopSpeakerStream: async (id: string) => { sim.stops.push(id); await sim.stopReply; },
+  }),
 }));
 
 vi.mock("ws", async () => {
@@ -101,6 +105,8 @@ const { updateSystemState, getSystemState } = await import("@/lib/state");
 const { triggerManualRun, WORKER_PLAYING } = await import("@/lib/scheduler/executor");
 const { priorityPoll, recoverWorkerRecordings } = await import("@/lib/scheduler/priority-poll");
 const { seedSpeaker, seedUser, seedTtsCue, insertClaimedRun, fakeProtectAdapter } = await import("./helpers");
+const { claimRtcStream, prepareOtherSpeakerUse } = await import("@/lib/protect/speaker-stream");
+const { getPrivateSession } = await import("@/lib/protect/private");
 const { streamToSpeakers, streamLoopToSpeakers, BRIDGE_ARM_MS } = await import("@/lib/protect/talkback");
 
 const userId = seedUser();
@@ -109,6 +115,8 @@ beforeEach(() => {
   sim.attempts.length = sim.relayed.length = 0;
   sim.sent = { hall: 0, gym: 0 };
   sim.queued = false;
+  sim.stops.length = 0;
+  sim.stopReply = undefined;
   sim.slowRoom = undefined;
   sim.trace.length = sim.closed.length = sim.peersClosed = sim.encodeMs = 0;
   updateSystemState({ speakerBusyUntil: null, workerHeartbeatAt: Date.now() });
@@ -129,6 +137,115 @@ it("recovers a channel that closes during the pacing wait", async () => {
   expect(sim.sent.hall > 10 || sim.relayed.includes("hall")).toBe(true);
 });
 
+it.each([0, 1])("rejoins the shared frame clock after a drop with a %s second gap", async gapSeconds => {
+  const until = Date.now() + 20_000;
+  const job = streamLoopToSpeakers(["hall", "gym"], {
+    rtc: true, files: ["first"], until, gapSeconds, shouldStop: () => false,
+  });
+  await vi.advanceTimersByTimeAsync(25_000);
+  expect((await job).missed).toEqual([]);
+  expect(sim.attempts.filter(id => id === "hall")).toHaveLength(2);
+  // Compare the same time interval after the recovered room's opening burst.
+  const packets = (id: string) => sim.trace.filter(p => p.id === id && p.at > until - 8000 && p.at < until - 1000)
+    .map(p => [p.at, p.tag, p.index]);
+  expect(packets("gym").length).toBeGreaterThan(145);
+  if (gapSeconds) expect(new Set(packets("gym").map(p => p[1]))).toEqual(new Set([1, 4]));
+  expect(packets("hall")).toEqual(packets("gym"));
+});
+
+it("a recovered drill room waits for the group's next complete spoken tag", async () => {
+  const job = streamLoopToSpeakers(["hall", "gym"], {
+    rtc: true, files: ["first"], until: Date.now() + 20_000, shouldStop: () => false, rejoinAtCycleStart: true,
+  });
+  await vi.advanceTimersByTimeAsync(25_000);
+  expect((await job).missed).toEqual([]);
+  // Hall dropped on frame ten. Its first non-silent frame after that must
+  // be the same opening that the uninterrupted gym is sending.
+  const resumed = sim.trace.filter(p => p.id === "hall").slice(10);
+  const first = resumed[0];
+  expect(first).toMatchObject({ tag: 1, index: 0 });
+  // The new channel sends its opening burst at the nominal boundary. The
+  // running gym queued that frame 400 ms earlier. Subsequent sends match.
+  const gymTags = sim.trace.filter(p => p.id === "gym" && p.index === 0);
+  expect(gymTags.some(p => Math.abs(first.at - p.at - 400) <= 1)).toBe(true);
+  for (const p of resumed.slice(12, 50)) expect(sim.trace).toContainEqual({ ...p, id: "gym" });
+});
+
+it("releases every completed WebRTC speaker at Protect", async () => {
+  const reply = Promise.withResolvers<void>();
+  sim.stopReply = reply.promise;
+  let finished = false;
+  const job = streamToSpeakers(["a", "b", "c", "d"], { rtc: true, file: "first" })
+    .then(result => { finished = true; return result; });
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(sim.stops.sort()).toEqual(["a", "b", "c", "d"]);
+  expect(finished).toBe(false);
+  reply.resolve();
+  expect((await job).missed).toEqual([]);
+});
+
+it("serializes stop and reuse per speaker, including another process taking the room", async () => {
+  const session = getPrivateSession();
+  const claim = () => claimRtcStream("room", session, () => {});
+  const first = await claim();
+  expect(first.opened()).toBe(true);
+  const reply = Promise.withResolvers<void>();
+  sim.stopReply = reply.promise;
+  const ending = first.release();
+  let admitted = false;
+  const incoming = claim().then(room => { admitted = true; return room; });
+  await prepareOtherSpeakerUse("another-room", session);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(admitted).toBe(false);
+  expect(sim.stops).toEqual(["room"]);
+  reply.resolve();
+  await ending;
+  await vi.advanceTimersByTimeAsync(100);
+  const second = await incoming;
+  expect(second.opened()).toBe(true);
+  await first.release();
+  expect(sim.stops).toEqual(["room"]);
+  await prepareOtherSpeakerUse("room", session);
+  await second.release();
+  expect(sim.stops).toEqual(["room", "room"]);
+});
+
+it("a replaced room sends no further frames and cannot reconnect or release the successor", async () => {
+  const until = Date.now() + 22_000;
+  const job = streamLoopToSpeakers(["a", "b"], {
+    rtc: true, files: ["first"], until, shouldStop: () => false,
+  });
+  await vi.advanceTimersByTimeAsync(2500);
+  const sent = sim.trace.filter(p => p.id === "a").length;
+  expect(sent).toBeGreaterThan(0);
+  await prepareOtherSpeakerUse("a", getPrivateSession());
+  await vi.advanceTimersByTimeAsync(23_000);
+  expect((await job).missed).toEqual([expect.objectContaining({ speakerId: "a", partial: true })]);
+  expect(sim.trace.filter(p => p.id === "a")).toHaveLength(sent);
+  expect(sim.attempts.filter(id => id === "a")).toHaveLength(1);
+  expect(sim.relayed).toEqual([]);
+  expect(sim.stops.sort()).toEqual(["a", "b"]);
+});
+
+it("logs an unconfirmed stop and lets the next use proceed after its lease expires", async () => {
+  const session = getPrivateSession();
+  const room = await claimRtcStream("lost", session, () => {});
+  expect(room.opened()).toBe(true);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    sim.stopReply = Promise.reject(new Error("Protect unavailable"));
+    await room.release();
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("release"), "lost", expect.any(Error));
+    let ready = false;
+    const next = prepareOtherSpeakerUse("lost", session).then(() => { ready = true; });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ready).toBe(false);
+    await vi.advanceTimersByTimeAsync(6000);
+    await next;
+    expect(sim.stops).toEqual(["lost"]);
+  } finally { warning.mockRestore(); }
+});
+
 it("names a silent room if the deadline expires during recovery", async () => {
   const result = await run("refuse", 6);
   expect(sim.relayed).toEqual([]);
@@ -139,6 +256,7 @@ it("tries the relay for the repeatedly refused room while leaving the healthy on
   await run("refuse", 45);
   expect(sim.relayed).toContain("hall");
   expect(sim.relayed).not.toContain("gym");
+  expect(sim.stops).toEqual(["gym"]);
 });
 
 it.each(["once", "repeat"])("aligns fresh and reused rooms for a %s override", async mode => {
@@ -188,6 +306,10 @@ describe.each(["Play once", "repeat"])("%s emergency takeover", mode => {
     expect(readyDelay).toBeLessThanOrEqual(1000);
     for (const id of readyRooms) expect(packets(id).map(p => p.at)).toEqual(readyTimes);
     expect(packets("d")[0].at - at).toBe(lateStart);
+    if (mode === "repeat") {
+      const nextOpening = packets("d")[24];
+      expect(packets("a").some(p => p.index === 0 && Math.abs(p.at - nextOpening.at) <= 1)).toBe(true);
+    }
     const cycle = Array.from({ length: 24 }, (_, i) => i);
     const expected = mode === "Play once" ? cycle : [...cycle, ...cycle];
     for (const id of targets) {
@@ -242,6 +364,7 @@ it("keeps manual playback, two successive repeating alerts and Stop on the worke
   poll();
   await vi.advanceTimersByTimeAsync(300);
   expect(getSystemState().speakerBusyUntil!).toBeGreaterThan(Date.now() + 60_000);
+  expect(sim.stops).toEqual([]);
   // A one-time interruption must resume the still-active repeat on the same
   // channels. The operator can also stop or replace it while it is playing.
   const once = triggerManualRun(adapter, {
@@ -269,6 +392,7 @@ it("keeps manual playback, two successive repeating alerts and Stop on the worke
     }
   }
   expect(sim.closed).toHaveLength(4);
+  expect(sim.stops.sort()).toEqual(["spk-A", "spk-B", "spk-C", "spk-D"]);
   expect(sim.peersClosed).toBe(1);
 });
 

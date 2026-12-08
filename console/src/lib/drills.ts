@@ -515,6 +515,7 @@ function startPhaseStream(
     }
     const r = await streamLoopToSpeakers(ids, {
       files: [...tagPaths, ...soundPaths],
+      rejoinAtCycleStart: true,
       gapSeconds: 0,
       until: endsAt,
       shouldStop: () => !stillThisPhase() || (env.rtcPriority && emergencyPending()),

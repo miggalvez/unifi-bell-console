@@ -1,8 +1,9 @@
 import dgram from "node:dgram";
 import { isIPv4 } from "node:net";
 import WebSocket from "ws";
+import { SpeakerInUse } from "./errors";
 import { PrivateSession, getPrivateSession } from "./private";
-import { RtcDelivery, BRIDGE_ARM_MS, BRIDGE_TAIL_MS } from "./rtc-sessions";
+import { RtcDelivery, BRIDGE_ARM_MS, BRIDGE_TAIL_MS, SILENT_FRAME } from "./rtc-sessions";
 import {
   ARM_MS, TAIL_MS, SYNC_WAIT_MS, FRAME_MS, LEAD_MS, LATE_NOTE_MS,
   DIRECT_KEEPALIVE_FRAMES, SESSION_RECOVERY_MS, TalkbackError,
@@ -48,11 +49,11 @@ export async function streamToSpeakers(speakerIds: string[], opts: StreamOptions
     // Encode once, fan out — all sockets get identical frames.
     frames = await encodeAdts(opts);
   } catch (err) {
-    route.bridge.close();
+    await route.bridge.close();
     throw new TalkbackError((err as Error).message, false, { cause: err });
   }
   if (frames.length === 0) {
-    route.bridge.close();
+    await route.bridge.close();
     throw new TalkbackError("no audio frames produced by ffmpeg", false);
   }
 
@@ -109,7 +110,7 @@ export async function streamToSpeakers(speakerIds: string[], opts: StreamOptions
     /* already closed */
   }
   // Every channel has been closed by its own sender; this drops the peer.
-  route.bridge.close();
+  await route.bridge.close();
   const sent = results.map((r) => r.status === "fulfilled" ? r.value : r.reason instanceof TalkbackError ? r.reason.sentFrames : 0);
   const interrupted = stopped();
   // Retain partial counts for mixed outcomes. If every sender failed,
@@ -153,7 +154,7 @@ interface Link {
   /** Keeps a session that is carrying nothing from looking dead. */
   keepAlive(): void;
   drained?(): boolean;
-  close(handoff?: () => boolean): void;
+  close(handoff?: () => boolean): void | Promise<void>;
 }
 
 function socketLink(ws: WebSocket): Link {
@@ -183,7 +184,7 @@ async function openLink(session: PrivateSession, speakerId: string, route: Route
     try {
       return await route.bridge.open(speakerId);
     } catch (err) {
-      if (route.bridge.superseded) throw err;
+      if (route.bridge.superseded || err instanceof SpeakerInUse) throw err;
       route.bridgeError ??= (err as Error).message;
     }
   }
@@ -300,10 +301,10 @@ async function sendOnLink(
     // Already classified (the refusal above): rewrapping it would drop
     // `retryable`, and the caller's safe retry would never run.
     if (err instanceof TalkbackError) throw err;
-    throw new TalkbackError((err as Error).message, sent > 0, { cause: err, retryable: link.bridged && sent === 0, sentFrames: sent });
+    throw new TalkbackError((err as Error).message, sent > 0, { cause: err, retryable: !(err instanceof SpeakerInUse) && link.bridged && sent === 0, sentFrames: sent });
   } finally {
     try {
-      link.close(handoffPending);
+      await link.close(handoffPending);
     } catch {
       /* already closing */
     }
@@ -312,6 +313,8 @@ async function sendOnLink(
 
 export interface LoopOptions extends RelayLoopOptions, InterruptOptions {
   rtc?: boolean;
+  /** A resumed drill must start with its spoken label. */
+  rejoinAtCycleStart?: boolean;
   onTrouble?: (speakerId: string, problem: string | null) => void;
 }
 
@@ -332,11 +335,11 @@ export async function streamLoopToSpeakers(speakerIds: string[], opts: LoopOptio
       gapFrames = await encodeAdts({ silenceSeconds: opts.gapSeconds, ffmpegPath: opts.ffmpegPath });
     }
   } catch (err) {
-    route.bridge.close();
+    await route.bridge.close();
     throw new TalkbackError((err as Error).message, false, { cause: err });
   }
   if (cycleFrames.length === 0) {
-    route.bridge.close();
+    await route.bridge.close();
     throw new TalkbackError("no audio frames produced by ffmpeg", false);
   }
 
@@ -368,7 +371,7 @@ export async function streamLoopToSpeakers(speakerIds: string[], opts: LoopOptio
   } catch {
     /* already closed */
   }
-  route.bridge.close();
+  await route.bridge.close();
   const ok = results.filter((r): r is PromiseFulfilledResult<LoopResult> => r.status === "fulfilled");
   if (ok.length === 0) throw everySpeakerFailed(results);
   const missed: SpeakerShortfall[] = [];
@@ -438,12 +441,28 @@ async function loopOneSpeaker(
     await waitUnless(SESSION_RECOVERY_MS, done);
   };
 
+  const period = cycleFrames.length + gapFrames.length;
+  const cycleMs = period * FRAME_MS;
+  const nextCycle = (epoch: number, time: number) => epoch + Math.ceil((time - epoch) / cycleMs) * cycleMs;
   while (!done()) {
+    if (opts.rejoinAtCycleStart && frames > 0) {
+      // Open near a drill tag. Holding a fresh speaker idle for an entire
+      // drill cycle can lose the session before it hears its first frame.
+      const { at } = await gate.start;
+      const setupMs = BRIDGE_ARM_MS + SYNC_WAIT_MS;
+      const openAt = nextCycle(at, Date.now() + setupMs) - setupMs;
+      await waitUnless(openAt - Date.now(), done);
+      if (done()) break;
+    }
     let link: Link;
     try {
       link = await openLink(session, speakerId, route, directTo !== undefined, bridgeFailures >= 2);
     } catch (err) {
       if (stopped()) break;
+      if (err instanceof SpeakerInUse) {
+        reportFirst();
+        throw new TalkbackError(err.message, frames > 0);
+      }
       await failed("could not open talkback: " + (err as Error).message);
       continue;
     }
@@ -458,7 +477,26 @@ async function loopOneSpeaker(
       let shared: PlaybackStart | undefined;
       const sharedKnown = gate.start.then((at) => { shared = at; });
       while (shared === undefined && !done()) await Promise.race([sharedKnown, sleep(50)]);
-      const t0 = Math.max(shared?.at ?? 0, ready);
+      const epoch = shared?.at ?? ready;
+      let t0 = Math.max(epoch, ready);
+      // A room that already heard part of this alert rejoins the current
+      // phrase or silence. Include the encoded gap in the shared clock.
+      let offset = 0;
+      let lateOpening = t0 > epoch;
+      if (frames > 0 && opts.rejoinAtCycleStart) {
+        const boundary = nextCycle(epoch, t0);
+        if (boundary - t0 <= SYNC_WAIT_MS) {
+          t0 = boundary;
+          lateOpening = false;
+        }
+        // If setup missed the tag and the next one is far away, play one
+        // complete labeled announcement now and align the next repetition.
+      } else if (frames > 0) {
+        const nextFrame = Math.ceil((t0 - epoch) / FRAME_MS);
+        offset = nextFrame % period;
+        t0 = epoch + nextFrame * FRAME_MS;
+        lateOpening = false;
+      }
       if (!shared?.continuePacing || link.resume?.next === undefined) {
         await waitUnless(t0 - Date.now(), () => done() || !link.isOpen());
       }
@@ -488,27 +526,43 @@ async function loopOneSpeaker(
       };
 
       streaming: while (!done()) {
-        // Restart a broken cycle at its announcement. Keep the number of
-        // frames already handed off, even if this cycle never finished.
-        for (const frame of cycleFrames) if (!(await sendPaced(frame))) break streaming;
-        cycles++;
-        bridgeFailures = 0;
-        if (trouble) {
-          trouble = null;
-          opts.onTrouble?.(speakerId, null);
+        for (let n = offset; n < cycleFrames.length; n++) {
+          if (!(await sendPaced(cycleFrames[n]))) break streaming;
         }
-        for (const frame of gapFrames) {
-          if (done() || !(await sendPaced(frame))) break streaming;
+        if (offset === 0) {
+          cycles++;
+          bridgeFailures = 0;
+          if (trouble) {
+            trouble = null;
+            opts.onTrouble?.(speakerId, null);
+          }
         }
+        if (lateOpening) {
+          // A newly added room gets its first announcement from the start.
+          // Pace silence up to the next group repetition, then use its clock.
+          const boundary = nextCycle(epoch, t0 + i * FRAME_MS);
+          while (t0 + (i + 1) * FRAME_MS <= boundary) {
+            if (done() || !(await sendPaced(SILENT_FRAME))) break streaming;
+          }
+          t0 = boundary;
+          i = 0;
+          lateOpening = false;
+        } else {
+          for (let n = Math.max(0, offset - cycleFrames.length); n < gapFrames.length; n++) {
+            if (done() || !(await sendPaced(gapFrames[n]))) break streaming;
+          }
+        }
+        offset = 0;
       }
       await waitUnless(bridged ? BRIDGE_TAIL_MS : TAIL_MS, stopped);
       if (!stopped() && link.drained && !link.drained()) {
         throw new Error("channel closed or still had queued audio at the end");
       }
     } catch (err) {
+      if (err instanceof SpeakerInUse) throw new TalkbackError(err.message, frames > 0);
       failure = (err as Error).message;
     } finally {
-      link.close(() => !!opts.handoffPending?.(speakerId));
+      await link.close(() => !!opts.handoffPending?.(speakerId));
     }
     // An asynchronous direct-send refusal must still surface on a clean exit.
     if (sink) await sink.settled();

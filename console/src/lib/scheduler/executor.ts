@@ -26,6 +26,7 @@ import {
   releaseSpeaker,
 } from "@/lib/speaker-lock";
 import { streamToSpeakers, TalkbackError, type SpeakerShortfall } from "@/lib/protect/talkback";
+import { getPrivateSession } from "@/lib/protect/private";
 import { coerceTone } from "@/lib/protect/tones";
 import { errorDetail, isPreTransmission } from "@/lib/protect/errors";
 import { planStoredPlay, playStored, summarizeStored } from "@/lib/stored-playback";
@@ -110,6 +111,11 @@ function resolveRunMacs(run: RunRow): string[] {
   return resolveTargetMacs(zoneId);
 }
 
+async function prepareSpeakers(ids: string[]) {
+  const { prepareOtherSpeakerUse } = await import("@/lib/protect/speaker-stream");
+  await Promise.all(ids.map(id => prepareOtherSpeakerUse(id, getPrivateSession())));
+}
+
 async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<ExecOutcome> {
   if (run.deliveryMethod === "PROTECT_WEBHOOK") {
     if (!run.webhookId) return { status: "FAILED", message: "cue has no webhook ID" };
@@ -158,6 +164,10 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
     const plan = await planStoredPlay(adapter, run, ids);
     if (interrupted?.()) return { status: "FAILED", message: "stood down for an emergency" };
     if (plan.use) {
+      if (env.rtcPriority) {
+        await prepareSpeakers(plan.targets);
+        if (interrupted?.()) return { status: "FAILED", message: "stood down for an emergency" };
+      }
       const t0 = performance.now();
       const stored = summarizeStored(await playStored(adapter, plan.ringtoneId, plan.targets), plan.offline);
       if (stored.status !== "FALLBACK") {
@@ -188,6 +198,7 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
   if (!run.ttsText) return { status: "FAILED", message: "cue has no TTS text" };
   const macs = resolveRunMacs(run);
   if (macs.length === 0) return { status: "FAILED", message: "no target speakers known" };
+  if (env.rtcPriority) await prepareSpeakers(speakerIdsForMacs(macs));
   const tone = coerceTone(run.ttsTone);
   const r = await attemptWithRetry(() => adapter.speak(run.ttsText!, macs, tone));
   if (!r.ok) {

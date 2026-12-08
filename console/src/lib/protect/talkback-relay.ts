@@ -437,6 +437,10 @@ export async function openTalkbackSocket(
   let cookie: string | undefined;
   try {
     ({ cookie } = await session.authHeaders());
+    if (handshakeTimeout !== undefined || env.rtcPriority) {
+      const { prepareOtherSpeakerUse } = await import("./speaker-stream");
+      await prepareOtherSpeakerUse(speakerId, session);
+    }
     const url = `wss://${env.protectHost}/proxy/protect/ws/talkback?speaker=${speakerId}`;
     const ws = new WebSocket(url, {
       headers: { Cookie: cookie, Origin: `https://${env.protectHost}` },

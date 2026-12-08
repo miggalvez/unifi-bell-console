@@ -783,6 +783,7 @@ describe("a repeating recorded phase streams continuously", () => {
     expect(opts.files[0]).toContain("Loop tag");
     expect(opts.files[1]).toContain("Loop alert");
     expect(opts.gapSeconds).toBe(0);
+    expect(opts).toHaveProperty("rejoinAtCycleStart", true);
 
     // The run records the whole phase, and the drill advanced past it.
     const run = db.select().from(schema.scheduledRuns).all().at(-1)!;

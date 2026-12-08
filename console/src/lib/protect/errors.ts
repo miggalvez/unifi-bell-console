@@ -33,3 +33,6 @@ export function isPreTransmission(err: unknown): boolean {
   const code = errorCode(err);
   return code !== undefined && PRE_TRANSMISSION_CODES.has(code);
 }
+
+/** An earlier open lost the speaker to another delivery. Do not retry it over the relay. */
+export class SpeakerInUse extends Error {}

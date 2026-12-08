@@ -166,7 +166,9 @@ export class PrivateSession {
     opts: { body?: unknown; form?: FormData; timeoutMs?: number; signal?: AbortSignal },
     retried = false,
   ): Promise<{ res: Response; ms: number }> {
+    opts.signal?.throwIfAborted();
     if (!this.cookie) await this.login();
+    opts.signal?.throwIfAborted();
     const headers: Record<string, string> = { Accept: "application/json" };
     const cookieUsed = this.cookie;
     if (this.cookie) headers.Cookie = this.cookie;
@@ -195,6 +197,27 @@ export class PrivateSession {
       return this.exchange(method, path, opts, true);
     }
     return { res, ms };
+  }
+
+  /** Close the Protect-side speaker sink after a WebRTC data channel ends. */
+  async stopSpeakerStream(id: string, signal: AbortSignal): Promise<void> {
+    // Login can be shared with other callers. Bound our wait without cancelling
+    // their login. The same signal prevents sending a stale POST after timeout.
+    signal.throwIfAborted();
+    const expired = Promise.withResolvers<never>();
+    const onAbort = () => expired.reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const send = async () => {
+        const { res } = await this.exchange("POST",
+          `/proxy/protect/api/speakers/${encodeURIComponent(id)}/stop-stream`, { signal });
+        await res.text();
+        if (!res.ok) throw new Error(`Protect stop-stream returned HTTP ${res.status}`);
+      };
+      await Promise.race([send(), expired.promise]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   /** For non-fetch consumers (the talkback WebSocket). */
