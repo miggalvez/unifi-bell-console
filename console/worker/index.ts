@@ -1,7 +1,8 @@
 /**
  * School Bell Console — scheduler worker.
  * Shares the SQLite DB with the Next.js web process.
- * Loops: claim (1s), health (30s), firmware/version (hourly), re-materialize (6h).
+ * Loops: claim (1s), health (30s), firmware/version (hourly), stored bell
+ * copies (10 min), re-materialize (6h).
  */
 import { count, lt } from "drizzle-orm";
 import { db, schema } from "@/lib/db/client";
@@ -15,6 +16,7 @@ import { tickAlert } from "@/lib/alerts";
 import { tickDrill } from "@/lib/drills";
 import { getSystemState, updateSystemState } from "@/lib/state";
 import { reconcileFobAlarms } from "@/lib/fobs/provision";
+import { syncStoredCopies } from "@/lib/stored-playback";
 
 const CLAIM_INTERVAL_MS = 1_000;
 const HEALTH_INTERVAL_MS = 30_000;
@@ -26,6 +28,11 @@ const FOB_RECONCILE_INTERVAL_MS = 15_000;
 const FOB_RECONCILE_MAX_AGE_MS = 15 * 60_000;
 /** Space out retries after a failed pass so an unreachable NVR is not hammered. */
 const FOB_RETRY_SPACING_MS = 60_000;
+const STORED_SYNC_INTERVAL_MS = 10 * 60_000;
+/** A pass that stepped aside for a bell or an alert comes back this soon. */
+const STORED_SYNC_BUSY_RETRY_MS = 60_000;
+/** The first pass waits for the first health poll, which records Protect's version. */
+const STORED_SYNC_START_DELAY_MS = 20_000;
 
 function log(msg: string): void {
   console.log(`[worker ${new Date().toISOString()}] ${msg}`);
@@ -125,6 +132,39 @@ async function main(): Promise<void> {
         console.error("[worker] fob reconcile error:", err);
       }
       await sleep(FOB_RECONCILE_INTERVAL_MS);
+    }
+  })().catch(() => {
+    /* best-effort */
+  });
+
+  // Stored bell copies — keeps each bell's sound in the speakers' own storage
+  // (PROTECT_STORED_PLAYBACK). Never at bell time: a pass that finds the
+  // speakers in use steps aside. Does nothing while the switch is off.
+  (async () => {
+    let lastReason: string | undefined;
+    await sleep(STORED_SYNC_START_DELAY_MS);
+    for (;;) {
+      let wait = STORED_SYNC_INTERVAL_MS;
+      try {
+        const r = await syncStoredCopies(realAdapter);
+        if (r.busy) wait = STORED_SYNC_BUSY_RETRY_MS;
+        if (r.uploaded > 0 || r.removed > 0 || r.assigned > 0 || r.errors.length > 0) {
+          log(
+            `stored bell copies: ${r.uploaded} uploaded, ${r.removed} removed, ${r.assigned} speaker list(s) updated` +
+              (r.busy ? ` — the rest waits: ${r.reason}` : "") +
+              (r.errors.length > 0 ? ` — ${r.errors.join("; ")}` : ""),
+          );
+        }
+        if (!r.busy) {
+          // Why bells are being streamed, said once per reason, not every ten minutes.
+          const reason = r.ran ? undefined : r.reason;
+          if (reason && reason !== lastReason) log(`stored bell copies: bells are being streamed — ${reason}`);
+          lastReason = reason;
+        }
+      } catch (err) {
+        console.error("[worker] stored-copy sync error:", err);
+      }
+      await sleep(wait);
     }
   })().catch(() => {
     /* best-effort */

@@ -36,6 +36,39 @@ Playback goes through UniFi Protect three ways:
   `PROTECT_TALKBACK_DIRECT_LOOPS`, to be turned on after a practice drill has
   been heard playing that way.
 
+**Bells from the speakers' own storage** (`PROTECT_STORED_PLAYBACK=true`,
+Protect 7.4 or later, off by default). A scheduled bell that is an uploaded
+recording can ring from a copy of the sound each speaker keeps itself: the
+worker uploads the sound to Protect (re-encoded as a mono MP3 under Protect's
+1 MB limit) and adds it to every speaker's list, and at bell time each speaker
+is told to play its own copy. Nothing is streamed, so Protect's five-minute
+pause cannot interrupt the bell, and — unlike a stream — every speaker answers
+the command, so Activity records which speakers accepted. The rules:
+
+- Only scheduled bells, and manual plays of a bell's sound. Emergency alerts,
+  drills and announcements always stream.
+- Before every bell the console asks Protect for its version and for each
+  speaker's list of stored sounds, and gives it four seconds to answer.
+  Protect answers "ok" and plays nothing for a sound a speaker was never
+  given, so the bell is streamed instead whenever a speaker lacks the copy,
+  was given it or reconnected less than a minute ago (it may still be
+  downloading), or Protect does not answer in time.
+- A speaker that accepted the bell is never asked again. One that definitely
+  refused is asked once more, alone, two seconds later — but only when every
+  first answer was clear and prompt. If any answer was unclear (Protect gave
+  up waiting, or the connection dropped) nothing is repeated and the bell is
+  recorded as DELIVERY_UNCERTAIN; if an answer took seconds, nothing is
+  repeated either, since a second try would ring one room long after the
+  rest. If every speaker refuses twice, the bell is streamed.
+- `PROTECT_STORED_PLAYBACK_TESTED="<Protect version>/<speaker firmware>"` names
+  the versions it was last heard working on. The calls are undocumented: when
+  Protect or a speaker runs anything else, bells are streamed and Activity
+  says why, until someone listens again and updates the setting.
+- Up to four bell sounds are kept on the speakers; replacing a bell's audio
+  replaces its copy within ten minutes (the bell is streamed meanwhile). The
+  worker changes the speakers' lists only while nothing is playing or due, and
+  removes only files it has on record as its own uploads.
+
 Triggers come back the other way too: **keychain remotes** (UniFi USL fobs).
 Admins map fob buttons to console actions on the Remotes page and the console
 auto-provisions matching alarms in UniFi OS's v2 Alarm Manager
@@ -265,9 +298,10 @@ Key facts the .env comments don't cover:
 ## Tests & verification
 
 ```
-npm test                        # 132 unit tests: DST materialization, exactly-once
+npm test                        # 404 unit tests: DST materialization, exactly-once
                                 # claims, no-double-bell executor, speaker lock,
-                                # repeating alerts, drill sequences, TTS voices, auth
+                                # repeating alerts, drill sequences, TTS voices, auth,
+                                # bells from the speakers' own storage
 npx tsx scripts/e2e-verify.ts   # webhook + TTS against the real console — AUDIBLE
 npx tsx scripts/m7-verify.ts <file.mp3>   # upload → stream → lock → cue — AUDIBLE
 npx tsx scripts/mic-verify.ts <rec.webm>  # browser-recording pipeline — AUDIBLE

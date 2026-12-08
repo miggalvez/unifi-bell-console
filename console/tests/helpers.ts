@@ -95,6 +95,12 @@ export function fakeProtectAdapter(overrides: Partial<ProtectAdapter> = {}): Pro
     listAlarms: vi.fn().mockResolvedValue([]),
     createAlarm: vi.fn().mockResolvedValue("alarm-id-1"),
     deleteAlarm: vi.fn().mockResolvedValue(undefined),
+    listPrivateSpeakers: vi.fn().mockResolvedValue([]),
+    listRingtones: vi.fn().mockResolvedValue([]),
+    uploadRingtone: vi.fn().mockResolvedValue([]),
+    deleteRingtone: vi.fn().mockResolvedValue(undefined),
+    setSpeakerAudioList: vi.fn().mockImplementation(async (_id: string, list: string[]) => list),
+    playStoredAudio: vi.fn().mockResolvedValue({ status: 200, ms: 250 }),
     ...overrides,
   };
 }
