@@ -547,7 +547,11 @@ describe("a looped direct send the OS rejects at the very end is not reported as
       directHosts: new Map([["hall", "10.0.0.1"], ["gym", "10.0.0.2"]]),
     });
     expect(r.missed).toEqual([{ speakerId: "gym", partial: true, error: expect.stringMatching(/10\.0\.0\.2.*EHOSTUNREACH/) }]);
-    expect(r.direct).toBe(1);
+    // Stop lands inside the opening burst, which each speaker sends in one go.
+    // Which of the two went first is down to which timer fired first: if it
+    // was gym, hall was stopped before it sent anything and has no run to count.
+    const hallBegan = seams.udp.some((d) => d.host === "10.0.0.1");
+    expect(r.direct).toBe(hallBegan ? 1 : 0);
     expect(r.ended).toBe("stopped");
   });
 });
