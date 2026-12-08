@@ -39,6 +39,7 @@ import {
   executeClaimedRun,
   audioPathForCue,
   audioPathsForCue,
+  describeBridged,
   describeDirect,
   describeShortfall,
   directHostsFor,
@@ -517,6 +518,7 @@ function startPhaseStream(
       until: endsAt,
       shouldStop: () => !stillThisPhase(),
       directHosts: directHostsFor(ids, env.talkbackDirectLoops),
+      rtc: env.talkbackRtcLoops,
     });
     // Rule 1 holds inside the loop too: zero completed cycles on a stream that
     // ran to its deadline means the announcement never made it out.
@@ -530,6 +532,7 @@ function startPhaseStream(
       (r.missed.length > 0 ? `${describeShortfall(r.missed, ids.length)} — ` : "") +
         `sounded ${r.cycles}× as one continuous stream` +
         describeDirect(r.direct, ids.length) +
+        describeBridged(r, ids.length) +
         (r.reconnects > 0 ? ` (${r.reconnects} reconnect${r.reconnects > 1 ? "s" : ""})` : "") +
         (r.ended === "stopped" ? " — stopped" : ""),
     );

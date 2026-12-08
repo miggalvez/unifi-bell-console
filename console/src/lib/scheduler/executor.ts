@@ -213,6 +213,7 @@ async function streamRecording(run: RunRow, files: string[] | undefined, ids: st
       const r = await streamToSpeakers(ids, {
         ...(files ? { files } : { file: run.audioPath! }),
         directHosts: directHostsFor(ids),
+        rtc: env.talkbackRtc,
       });
       const total = r.sent.reduce((a, b) => a + b, 0);
       if (total === 0) return { status: "FAILED", message: "no audio frames transmitted" };
@@ -228,6 +229,7 @@ async function streamRecording(run: RunRow, files: string[] | undefined, ids: st
           message:
             `${describeShortfall(r.missed, ids.length)} — streamed ${r.sent.join("/")} of ${r.frames} frames` +
             describeDirect(r.direct, ids.length) +
+            describeBridged(r, ids.length) +
             retried,
         };
       }
@@ -238,6 +240,7 @@ async function streamRecording(run: RunRow, files: string[] | undefined, ids: st
         latencyMs: performance.now() - t0,
         message:
           `streamed ${r.sent.join("/")} frames${describeDirect(r.direct, ids.length)}` +
+          describeBridged(r, ids.length) +
           " (no delivery confirmation available)" +
           retried,
       };
@@ -363,6 +366,19 @@ export function directHostsFor(ids: string[], enabled = env.talkbackDirect): Map
 export function describeDirect(direct: number | undefined, targeted: number): string {
   if (!direct) return "";
   return direct >= targeted ? " directly to the speakers" : ` (${direct} of ${targeted} speakers directly)`;
+}
+
+/**
+ * Says when the audio rode the console's data channel — and, when it was meant
+ * to and could not, that it was relayed through Protect instead and why. A
+ * skip on a delivery that fell back is Protect's pause again, not a new fault.
+ */
+export function describeBridged(r: { bridged?: number; bridgeError?: string }, targeted: number): string {
+  const n = r.bridged ?? 0;
+  const fellBack = r.bridgeError ? ` relayed through Protect instead (${r.bridgeError})` : "";
+  if (n >= targeted && n > 0) return " over the console's data channel";
+  if (n > 0) return ` (${n} of ${targeted} speakers over the console's data channel${fellBack ? `; the rest${fellBack}` : ""})`;
+  return fellBack ? ` — data channel unavailable,${fellBack}` : "";
 }
 
 /** Talkback addresses speakers by Protect id; zones store MACs. */

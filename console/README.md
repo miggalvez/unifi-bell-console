@@ -35,6 +35,19 @@ Playback goes through UniFi Protect three ways:
   alerts and drill sounds have their own switch,
   `PROTECT_TALKBACK_DIRECT_LOOPS`, to be turned on after a practice drill has
   been heard playing that way.
+  With `PROTECT_TALKBACK_RTC=true` the frames travel over a WebRTC data
+  channel to the console instead (`src/lib/protect/rtc-bridge.ts`). UniFi Core
+  bridges that channel to the speaker in native code, outside Protect's main
+  thread, so the five-minute pause cannot reach the audio — and the console is
+  still the sender, which Protect 7.4 requires and direct audio cannot offer.
+  One peer is set up per delivery, with one channel per speaker; if the peer
+  cannot be had, the delivery is relayed through Protect as before, Activity
+  says why, and the next five minutes of deliveries skip the attempt. The
+  calls are undocumented: after a UniFi OS or Protect update run
+  `npx tsx scripts/talkback-rtc.ts` (silent, involves no speaker) and listen
+  to one announcement. Repeating alerts and drill sounds have their own
+  switch, `PROTECT_TALKBACK_RTC_LOOPS`. Data channels only — a media track
+  requested on this peer once hung UniFi Core until its watchdog restarted it.
 
 **Bells from the speakers' own storage** (`PROTECT_STORED_PLAYBACK=true`,
 Protect 7.4 or later, off by default). A scheduled bell that is an uploaded

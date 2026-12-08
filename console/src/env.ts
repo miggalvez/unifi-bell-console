@@ -70,6 +70,23 @@ export const env = {
     return process.env.PROTECT_TALKBACK_DIRECT_LOOPS === "true";
   },
   /**
+   * Send recorded audio over the console's WebRTC data channel instead of
+   * Protect's relay, so Protect's five-minute pause cannot interrupt it. The
+   * console stays the sender, so unlike direct audio it works with Protect
+   * 7.4. Opt-in; a delivery that cannot get the channel uses the relay.
+   */
+  get talkbackRtc() {
+    return process.env.PROTECT_TALKBACK_RTC === "true";
+  },
+  /**
+   * The same, for repeating alerts and drill sounds. Its own switch because
+   * those are the emergency path: turn it on only after hearing a full drill
+   * play this way.
+   */
+  get talkbackRtcLoops() {
+    return process.env.PROTECT_TALKBACK_RTC_LOOPS === "true";
+  },
+  /**
    * Ring ordinary bells from the copy of the sound each speaker keeps in its
    * own storage, instead of streaming it. Opt-in, and only used while Protect
    * and the speakers run the versions named in storedPlaybackTested.

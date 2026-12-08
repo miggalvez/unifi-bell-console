@@ -19,6 +19,7 @@ import {
   executeClaimedRun,
   audioPathForCue,
   audioPathsForCue,
+  describeBridged,
   describeDirect,
   describeShortfall,
   directHostsFor,
@@ -243,6 +244,7 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
       until,
       shouldStop: () => !stillThisAlert(),
       directHosts: directHostsFor(ids, env.talkbackDirectLoops),
+      rtc: env.talkbackRtcLoops,
     });
     // An alert that reached only some rooms names the rest, so someone can go
     // and tell them in person.
@@ -251,6 +253,7 @@ function startAlertStream(cue: typeof schema.soundCues.$inferSelect, state: Syst
       (r.missed.length > 0 ? `${describeShortfall(r.missed, ids.length)} — ` : "") +
         `sounded ${r.cycles}× as one continuous stream` +
         describeDirect(r.direct, ids.length) +
+        describeBridged(r, ids.length) +
         (r.reconnects > 0 ? ` (${r.reconnects} reconnect${r.reconnects > 1 ? "s" : ""})` : "") +
         (r.ended === "stopped" ? " — stopped" : ""),
     );

@@ -1,7 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["better-sqlite3"],
+  // Native modules: loaded from node_modules at run time, never bundled.
+  serverExternalPackages: ["better-sqlite3", "node-datachannel"],
   async headers() {
     return [
       {
