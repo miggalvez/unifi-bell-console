@@ -26,6 +26,8 @@ import {
 } from "@/lib/speaker-lock";
 import { streamToSpeakers, TalkbackError, type SpeakerShortfall } from "@/lib/protect/talkback";
 import { coerceTone } from "@/lib/protect/tones";
+import { errorDetail, isPreTransmission } from "@/lib/protect/errors";
+import { planStoredPlay, playStored, summarizeStored } from "@/lib/stored-playback";
 import { audioPath } from "@/lib/audio";
 
 export type RunRow = typeof schema.scheduledRuns.$inferSelect;
@@ -36,34 +38,12 @@ export interface ExecOutcome {
   httpStatus?: number;
   latencyMs?: number;
   message?: string;
-}
-
-const PRE_TRANSMISSION_CODES = new Set([
-  "ECONNREFUSED",
-  "ENOTFOUND",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-  "UND_ERR_CONNECT_TIMEOUT",
-]);
-
-function errorCode(err: unknown): string | undefined {
-  for (let e = err as { code?: unknown; cause?: unknown } | undefined; e; e = e.cause as typeof e) {
-    if (typeof e.code === "string") return e.code;
-  }
-  return undefined;
-}
-
-function errorDetail(err: unknown): string {
-  const parts: string[] = [];
-  for (let e = err as { message?: string; code?: string; cause?: unknown } | undefined; e; e = e.cause as typeof e) {
-    parts.push([e.code, e.message].filter(Boolean).join(" ") || String(e));
-  }
-  return parts.join(" <- ").slice(0, 400) || "unknown error";
-}
-
-function isPreTransmission(err: unknown): boolean {
-  const code = errorCode(err);
-  return code !== undefined && PRE_TRANSMISSION_CODES.has(code);
+  /**
+   * Set when delivery returned while a speaker is, or may be, still playing —
+   * a stored bell is acknowledged in a fraction of a second and then sounds
+   * for its full length. The speakers stay claimed whatever the status says.
+   */
+  stillSounding?: boolean;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -162,59 +142,38 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
     const macs = resolveRunMacs(run);
     const ids = speakerIdsForMacs(macs);
     if (ids.length === 0) return { status: "FAILED", message: "no target speakers known" };
-    const t0 = performance.now();
-    // A speaker that is still tearing down the previous talkback session drops
-    // the next one before a byte goes out. That is intermittent, and provably
-    // nothing played — the same test the no-double-bell rule uses — so it is
-    // safe to try again rather than report a silence nobody asked for.
-    let lastErr: unknown;
-    for (let attempt = 1; attempt <= TALKBACK_ATTEMPTS; attempt++) {
-      try {
-        const r = await streamToSpeakers(ids, {
-          ...(files ? { files } : { file: run.audioPath! }),
-          directHosts: directHostsFor(ids),
-        });
-        const total = r.sent.reduce((a, b) => a + b, 0);
-        if (total === 0) return { status: "FAILED", message: "no audio frames transmitted" };
-        const retried =
-          (attempt > 1 ? ` — after ${attempt - 1} retry` : "") + (r.late.length > 0 ? ` — ${describeLate(r.late)}` : "");
-        // Some rooms heard it and some did not. Not a failure — retrying would
-        // ring it twice where it did play — but never a plain success either:
-        // that is how two offline speakers went unnoticed for five days.
-        if (r.missed.length > 0) {
-          return {
-            status: "PARTIAL",
-            latencyMs: performance.now() - t0,
-            message:
-              `${describeShortfall(r.missed, ids.length)} — streamed ${r.sent.join("/")} of ${r.frames} frames` +
-              describeDirect(r.direct, ids.length) +
-              retried,
-          };
-        }
-        // Talkback is write-only: Protect acknowledges nothing, so a completed
-        // transmission is the strongest claim we can honestly make.
+
+    // An ordinary bell rings from the copy each speaker keeps in its own
+    // storage, when that is switched on and every check passes (see
+    // stored-playback.ts). Anything else — and any doubt — is streamed, with
+    // the reason added to the Activity line when there is one worth reading.
+    let note: string | null = null;
+    const plan = await planStoredPlay(adapter, run, ids);
+    if (plan.use) {
+      const t0 = performance.now();
+      const stored = summarizeStored(await playStored(adapter, plan.ringtoneId, plan.targets), plan.offline);
+      if (stored.status !== "FALLBACK") {
         return {
-          status: "SUCCESS",
+          status: stored.status,
+          httpStatus: stored.status === "SUCCESS" ? 200 : undefined,
           latencyMs: performance.now() - t0,
-          message:
-            `streamed ${r.sent.join("/")} frames${describeDirect(r.direct, ids.length)}` +
-            " (no delivery confirmation available)" +
-            retried,
+          message: stored.message,
+          stillSounding: stored.sounding,
         };
-      } catch (err) {
-        lastErr = err;
-        // Only a mid-stream failure is genuinely ambiguous. A setup failure
-        // (encode, auth, connect, refused session) means nothing played.
-        const transmitted = err instanceof TalkbackError ? err.transmitted : true;
-        if (transmitted) return { status: "DELIVERY_UNCERTAIN", message: errorDetail(err) };
-        // Only a refused session is worth another go; an encode or auth
-        // failure will fail the same way every time.
-        const retryable = err instanceof TalkbackError && err.retryable;
-        if (!retryable) return { status: "FAILED", message: errorDetail(err) };
-        if (attempt < TALKBACK_ATTEMPTS) await sleep(TALKBACK_RETRY_MS);
       }
+      // Every speaker said no, so nothing is playing and nothing may be:
+      // streaming it now cannot ring any room twice. The speakers were claimed
+      // for a bell that started at once; this one starts seconds later.
+      note = stored.message;
+      holdSpeakerFor(
+        estimateDurationMs({ deliveryMethod: run.deliveryMethod, estimatedDurationMs: run.estimatedDurationMs }) +
+          TALKBACK_RECOVERY_MS,
+      );
+    } else {
+      note = plan.note;
     }
-    return { status: "FAILED", message: errorDetail(lastErr) };
+    const streamed = await streamRecording(run, files, ids);
+    return note ? { ...streamed, message: [streamed.message, note].filter(Boolean).join(" — ") } : streamed;
   }
 
   // PROTECT_NATIVE_TTS
@@ -239,6 +198,63 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
           ? `HTTP 400 — Protect rejected the request (voice "${tone}"?)${r.detail ? `: ${r.detail}` : ""}`
           : `HTTP ${r.status}${r.detail ? `: ${r.detail}` : ""}`,
   };
+}
+
+/** Streams a recording to the speakers over talkback — the path every recording took before stored playback. */
+async function streamRecording(run: RunRow, files: string[] | undefined, ids: string[]): Promise<ExecOutcome> {
+  const t0 = performance.now();
+  // A speaker that is still tearing down the previous talkback session drops
+  // the next one before a byte goes out. That is intermittent, and provably
+  // nothing played — the same test the no-double-bell rule uses — so it is
+  // safe to try again rather than report a silence nobody asked for.
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= TALKBACK_ATTEMPTS; attempt++) {
+    try {
+      const r = await streamToSpeakers(ids, {
+        ...(files ? { files } : { file: run.audioPath! }),
+        directHosts: directHostsFor(ids),
+      });
+      const total = r.sent.reduce((a, b) => a + b, 0);
+      if (total === 0) return { status: "FAILED", message: "no audio frames transmitted" };
+      const retried =
+        (attempt > 1 ? ` — after ${attempt - 1} retry` : "") + (r.late.length > 0 ? ` — ${describeLate(r.late)}` : "");
+      // Some rooms heard it and some did not. Not a failure — retrying would
+      // ring it twice where it did play — but never a plain success either:
+      // that is how two offline speakers went unnoticed for five days.
+      if (r.missed.length > 0) {
+        return {
+          status: "PARTIAL",
+          latencyMs: performance.now() - t0,
+          message:
+            `${describeShortfall(r.missed, ids.length)} — streamed ${r.sent.join("/")} of ${r.frames} frames` +
+            describeDirect(r.direct, ids.length) +
+            retried,
+        };
+      }
+      // Talkback is write-only: Protect acknowledges nothing, so a completed
+      // transmission is the strongest claim we can honestly make.
+      return {
+        status: "SUCCESS",
+        latencyMs: performance.now() - t0,
+        message:
+          `streamed ${r.sent.join("/")} frames${describeDirect(r.direct, ids.length)}` +
+          " (no delivery confirmation available)" +
+          retried,
+      };
+    } catch (err) {
+      lastErr = err;
+      // Only a mid-stream failure is genuinely ambiguous. A setup failure
+      // (encode, auth, connect, refused session) means nothing played.
+      const transmitted = err instanceof TalkbackError ? err.transmitted : true;
+      if (transmitted) return { status: "DELIVERY_UNCERTAIN", message: errorDetail(err) };
+      // Only a refused session is worth another go; an encode or auth
+      // failure will fail the same way every time.
+      const retryable = err instanceof TalkbackError && err.retryable;
+      if (!retryable) return { status: "FAILED", message: errorDetail(err) };
+      if (attempt < TALKBACK_ATTEMPTS) await sleep(TALKBACK_RETRY_MS);
+    }
+  }
+  return { status: "FAILED", message: errorDetail(lastErr) };
 }
 
 /**
@@ -434,7 +450,12 @@ export async function executeClaimedRun(adapter: ProtectAdapter, runId: number):
     }
     // A failure means nothing is playing; free the speaker immediately. A
     // partial delivery did play, so it keeps the recovery window like a success.
-    if (!wasPlayed(outcome.status)) releaseSpeaker();
+    // "Uncertain" from stored playback is the exception: some rooms are ringing.
+    if (!wasPlayed(outcome.status) && !outcome.stillSounding) releaseSpeaker();
+    // A stored bell has only just begun when its answers are in — and the last
+    // speaker to answer (a second try, a slow one) begins last. Its whole
+    // length, then the recovery window, are counted from here.
+    else if (outcome.stillSounding) holdSpeakerFor(playMs + TALKBACK_RECOVERY_MS);
     // A recording's recovery window is counted from when it actually ended,
     // not from when the estimate said it would.
     else if (run.deliveryMethod === "PROTECT_TALKBACK_AUDIO") holdSpeakerFor(TALKBACK_RECOVERY_MS);
@@ -528,6 +549,11 @@ export async function triggerManualRun(adapter: ProtectAdapter, t: ManualTrigger
           webhookId: t.copyOf.webhookId,
           ttsText: t.copyOf.ttsText,
           ttsTone: t.copyOf.ttsTone,
+          // A recording is its file: without these a re-triggered bell or
+          // announcement had nothing to play.
+          audioPath: t.copyOf.audioPath,
+          audioPaths: t.copyOf.audioPaths,
+          estimatedDurationMs: t.copyOf.estimatedDurationMs,
           targetMacs: t.copyOf.targetMacs,
         }
       : {

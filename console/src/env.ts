@@ -69,6 +69,22 @@ export const env = {
   get talkbackDirectLoops() {
     return process.env.PROTECT_TALKBACK_DIRECT_LOOPS === "true";
   },
+  /**
+   * Ring ordinary bells from the copy of the sound each speaker keeps in its
+   * own storage, instead of streaming it. Opt-in, and only used while Protect
+   * and the speakers run the versions named in storedPlaybackTested.
+   */
+  get storedPlayback() {
+    return process.env.PROTECT_STORED_PLAYBACK === "true";
+  },
+  /**
+   * "<Protect version>/<speaker firmware>" that stored playback was last heard
+   * working on, e.g. "7.4.114/1.0.8". Anything else running means bells go
+   * back to streaming until someone listens again and updates this.
+   */
+  get storedPlaybackTested() {
+    return (process.env.PROTECT_STORED_PLAYBACK_TESTED ?? "").trim();
+  },
   get ffmpegPath() {
     return process.env.FFMPEG_PATH ?? "ffmpeg";
   },

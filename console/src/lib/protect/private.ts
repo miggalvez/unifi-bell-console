@@ -8,9 +8,27 @@
  * watcher flags TTS for re-validation whenever the Protect version changes.
  */
 import { randomUUID } from "node:crypto";
-import { fetch, type Response } from "undici";
+import { fetch, FormData, type Response } from "undici";
 import { env } from "@/env";
 import { dispatcher } from "./http";
+
+/**
+ * How long a stored-play command may wait for its answer. Protect holds a
+ * command behind a speaker that is still releasing a talkback session (about
+ * 5s) and then gives the speaker 5s to answer, so a real answer can take ten.
+ */
+export const STORED_PLAY_TIMEOUT_MS = 12_000;
+
+/** A sound file held by Protect that speakers can be told to download. */
+export interface RingtoneFile {
+  /** Also the file's name on the console: "<uuid>.mp3" (or ".ogg"). */
+  id: string;
+  name?: string;
+  /** The uploaded file's own name, without its extension. */
+  originalName?: string;
+  size?: number;
+  [key: string]: unknown;
+}
 
 export interface PrivateSpeaker {
   id: string;
@@ -133,25 +151,48 @@ export class PrivateSession {
   }
 
   async request(method: string, path: string, body?: unknown, retried = false): Promise<{ res: Response; ms: number }> {
+    return this.exchange(method, path, { body }, retried);
+  }
+
+  /**
+   * request(), plus the two things a few calls need: a file upload instead of
+   * a JSON body, and a limit on how long to wait. A 401 is answered by the
+   * console's own front door before Protect sees the request, so signing in
+   * again and repeating it cannot make anything happen twice.
+   */
+  private async exchange(
+    method: string,
+    path: string,
+    opts: { body?: unknown; form?: FormData; timeoutMs?: number; signal?: AbortSignal },
+    retried = false,
+  ): Promise<{ res: Response; ms: number }> {
     if (!this.cookie) await this.login();
     const headers: Record<string, string> = { Accept: "application/json" };
     const cookieUsed = this.cookie;
     if (this.cookie) headers.Cookie = this.cookie;
     if (this.csrf) headers["X-CSRF-Token"] = this.csrf;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
+    // A form sets its own multipart Content-Type, boundary included.
+    if (!opts.form && opts.body !== undefined) headers["Content-Type"] = "application/json";
     const t0 = performance.now();
     const res = await fetch(`${this.base()}${path}`, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: opts.form ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body)),
       dispatcher,
+      // `signal` is one limit for the whole call, a repeat after signing in
+      // again included; `timeoutMs` is a limit per attempt.
+      ...(opts.signal
+        ? { signal: opts.signal }
+        : opts.timeoutMs
+          ? { signal: AbortSignal.timeout(opts.timeoutMs) }
+          : {}),
     });
     const ms = performance.now() - t0;
     this.captureCsrf(res);
     if (res.status === 401 && !retried) {
       await res.text().catch(() => "");
       this.invalidate(cookieUsed ?? undefined);
-      return this.request(method, path, body, true);
+      return this.exchange(method, path, opts, true);
     }
     return { res, ms };
   }
@@ -272,6 +313,94 @@ export class PrivateSession {
     const { res, ms } = await this.request("POST", "/api/v2/alarms/protect/test", body);
     const ok = res.status >= 200 && res.status < 300;
     const detail = (await res.text().catch(() => "")).slice(0, 300);
+    return { status: res.status, ms, detail: ok ? "" : detail };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sounds stored on the speakers (Protect 7.4). Protect keeps a small library
+  // of sound files; a speaker downloads the ones on its `audioList` and can be
+  // told to play one from its own storage. Contract read from Protect 7.4.114's
+  // server code and verified by ear on speaker firmware 1.0.8, 2026-12-07.
+  // ---------------------------------------------------------------------------
+
+  /** Every speaker with the fields the official API leaves out (audioList, firmware). */
+  async listPrivateSpeakers(): Promise<PrivateSpeaker[]> {
+    return this.requireJson<PrivateSpeaker[]>("GET", "/proxy/protect/api/speakers");
+  }
+
+  async listRingtones(): Promise<RingtoneFile[]> {
+    return this.requireJson<RingtoneFile[]>("GET", "/proxy/protect/api/files/ringtones");
+  }
+
+  /**
+   * Adds an MP3 (1 MB at most) to Protect's sound library. Protect answers
+   * with every file it made from the upload: the MP3 the speakers use, and a
+   * transcoded twin for doorbells.
+   */
+  async uploadRingtone(mp3: Buffer, fileName: string): Promise<RingtoneFile[]> {
+    const form = new FormData();
+    form.set("file", new Blob([new Uint8Array(mp3)], { type: "audio/mpeg" }), fileName);
+    const path = "/proxy/protect/api/files/ringtones?supportedBy=speaker";
+    const { res } = await this.exchange("POST", path, { form, timeoutMs: 30_000 });
+    if (res.status < 200 || res.status >= 300) {
+      const text = (await res.text().catch(() => "")).slice(0, 300);
+      throw new Error(`POST ${path} -> HTTP ${res.status}${text ? ` ${text}` : ""}`);
+    }
+    return (await res.json()) as RingtoneFile[];
+  }
+
+  /**
+   * Protect also takes a deleted sound off every speaker's list. 404 = already
+   * gone. `withinMs` limits the whole call for a caller working to a deadline.
+   */
+  async deleteRingtone(id: string, withinMs?: number): Promise<void> {
+    const path = `/proxy/protect/api/files/ringtones/${encodeURIComponent(id)}`;
+    const { res } = await this.exchange("DELETE", path, { signal: withinMs ? AbortSignal.timeout(withinMs) : undefined });
+    const text = (await res.text().catch(() => "")).slice(0, 300);
+    if (res.status === 404) return;
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`DELETE ${path} -> HTTP ${res.status}${text ? ` ${text}` : ""}`);
+    }
+  }
+
+  /**
+   * Replaces the list of sounds a speaker keeps in its own storage; the
+   * speaker downloads what is new. Returns the list Protect now holds.
+   * `withinMs` limits the whole call for a caller working to a deadline.
+   */
+  async setSpeakerAudioList(speakerId: string, audioList: string[], withinMs?: number): Promise<string[]> {
+    const path = `/proxy/protect/api/speakers/${encodeURIComponent(speakerId)}`;
+    const { res } = await this.exchange("PATCH", path, {
+      body: { audioList },
+      signal: withinMs ? AbortSignal.timeout(withinMs) : undefined,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      const text = (await res.text().catch(() => "")).slice(0, 300);
+      throw new Error(`PATCH ${path} -> HTTP ${res.status}${text ? ` ${text}` : ""}`);
+    }
+    const updated = (await res.json()) as PrivateSpeaker;
+    return Array.isArray(updated.audioList) ? updated.audioList.filter((x): x is string => typeof x === "string") : [];
+  }
+
+  /**
+   * Tells one speaker to play a stored sound once. Protect waits for the
+   * speaker's own answer: 200 when it said yes, 400 when Protect has it as
+   * disconnected, 500 when it refused or never answered.
+   *
+   * It also answers 200 — and plays nothing — when the sound is not on the
+   * speaker's audioList, so a caller must check the list first.
+   */
+  async playStoredAudio(
+    speakerId: string,
+    ringtoneId: string,
+  ): Promise<{ status: number; ms: number; detail?: string }> {
+    const { res, ms } = await this.exchange(
+      "POST",
+      `/proxy/protect/api/speakers/${encodeURIComponent(speakerId)}/play-audio`,
+      { body: { ringtoneId, repeat: 1 }, timeoutMs: STORED_PLAY_TIMEOUT_MS },
+    );
+    const ok = res.status >= 200 && res.status < 300;
+    const detail = (await res.text().catch(() => "")).slice(0, 200);
     return { status: res.status, ms, detail: ok ? "" : detail };
   }
 
