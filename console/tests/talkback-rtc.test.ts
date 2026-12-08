@@ -223,15 +223,20 @@ describe("streamToSpeakers over the console's data channel", () => {
     expect(r.bridgeError).toMatch(/did not open/);
   });
 
-  it("Protect refusing the session closes the channel before any audio: safe to retry, nothing relayed", async () => {
-    reset({ hall: "refused-by-protect", gym: "refused-by-protect" });
-    const err = await streamToSpeakers(["hall", "gym"], { beeps: 1, rtc: true }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(TalkbackError);
-    expect((err as InstanceType<typeof TalkbackError>).transmitted).toBe(false);
-    expect((err as InstanceType<typeof TalkbackError>).retryable).toBe(true);
-    // A refused session is not a reason to open a second one over the relay.
-    expect(wsTotal()).toBe(0);
-    expect(seams.bridgesClosed).toBe(1);
+  it("retries a refused room once, then relays only that room", async () => {
+    vi.useFakeTimers();
+    try {
+      reset({ gym: "refused-by-protect" });
+      const job = streamToSpeakers(["hall", "gym"], { beeps: 1, rtc: true });
+      await vi.advanceTimersByTimeAsync(25_000);
+      const result = await job;
+      expect(result.sent).toEqual([5, 5]);
+      expect(result.missed).toEqual([]);
+      expect(result.bridged).toBe(1);
+      expect(result.bridgeError).toMatch(/refused/);
+      expect(seams.channelsOpened).toEqual(["hall", "gym", "gym"]);
+      expect([...seams.wsSends]).toEqual([["gym", 5]]);
+    } finally { vi.useRealTimers(); }
   });
 
   it("a channel cut off mid-stream is a shortfall, marked partial, and is not replayed over the relay", async () => {
@@ -243,12 +248,11 @@ describe("streamToSpeakers over the console's data channel", () => {
     expect(r.bridged).toBe(2);
   });
 
-  it("a channel that closes while a frame waits its turn is a shortfall too, with its reason, and is not replayed", async () => {
+  it("a channel that closes while a frame waits its turn retains the reason and partial count", async () => {
     reset({ gym: "closes-while-waiting" });
     const r = await streamToSpeakers(["hall", "gym"], { beeps: 1, rtc: true });
-    expect(r.sent[0]).toBe(5);
+    expect(r.sent).toEqual([5, 2]);
     expect(r.missed).toEqual([{ speakerId: "gym", partial: true, error: "the speaker's channel has closed" }]);
-    expect(seams.channelSends.get("gym")).toBe(2);
     expect(wsTotal()).toBe(0);
   });
 
@@ -267,7 +271,7 @@ describe("streamToSpeakers over the console's data channel", () => {
     expect(r.bridged).toBe(1);
   });
 
-  it("drops the peer even when the audio could not be encoded", async () => {
+  it("does not open a peer when the audio could not be encoded", async () => {
     reset();
     seams.frames = 0;
     const err = await streamToSpeakers(["hall"], { beeps: 1, rtc: true })
@@ -275,7 +279,7 @@ describe("streamToSpeakers over the console's data channel", () => {
       .finally(() => (seams.frames = 5));
     expect(err).toBeInstanceOf(TalkbackError);
     expect(seams.channelsOpened).toEqual([]);
-    expect(seams.bridgesClosed).toBe(1);
+    expect(seams.bridgesMade).toBe(0);
   });
 });
 

@@ -9,7 +9,7 @@
  * retried automatically — the UI offers a manual re-trigger instead.
  */
 import { isIPv4 } from "node:net";
-import { asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull } from "drizzle-orm";
 import { env } from "@/env";
 import { db, schema } from "@/lib/db/client";
 import { writeAudit } from "@/lib/audit";
@@ -29,6 +29,8 @@ import { coerceTone } from "@/lib/protect/tones";
 import { errorDetail, isPreTransmission } from "@/lib/protect/errors";
 import { planStoredPlay, playStored, summarizeStored } from "@/lib/stored-playback";
 import { audioPath } from "@/lib/audio";
+import { getSystemState } from "@/lib/state";
+import { alertKey, beginOnce, deliveryInterrupted, emergencyPending, endOnce } from "./priority";
 
 export type RunRow = typeof schema.scheduledRuns.$inferSelect;
 export type RunStatus = RunRow["status"];
@@ -147,8 +149,13 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
     // storage, when that is switched on and every check passes (see
     // stored-playback.ts). Anything else — and any doubt — is streamed, with
     // the reason added to the Activity line when there is one worth reading.
+    const emergency = run.source === "EMERGENCY";
+    const interrupted = deliveryInterrupted(run.id, emergency);
+    const cancelled = interrupted;
+    if (cancelled()) return { status: "FAILED", message: "stood down for an emergency" };
     let note: string | null = null;
     const plan = await planStoredPlay(adapter, run, ids);
+    if (cancelled()) return { status: "FAILED", message: "stood down for an emergency" };
     if (plan.use) {
       const t0 = performance.now();
       const stored = summarizeStored(await playStored(adapter, plan.ringtoneId, plan.targets), plan.offline);
@@ -172,7 +179,7 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
     } else {
       note = plan.note;
     }
-    const streamed = await streamRecording(run, files, ids);
+    const streamed = await streamRecording(run, files, ids, interrupted);
     return note ? { ...streamed, message: [streamed.message, note].filter(Boolean).join(" — ") } : streamed;
   }
 
@@ -201,7 +208,7 @@ async function performDelivery(adapter: ProtectAdapter, run: RunRow): Promise<Ex
 }
 
 /** Streams a recording to the speakers over talkback — the path every recording took before stored playback. */
-async function streamRecording(run: RunRow, files: string[] | undefined, ids: string[]): Promise<ExecOutcome> {
+async function streamRecording(run: RunRow, files: string[] | undefined, ids: string[], interrupted: () => boolean): Promise<ExecOutcome> {
   const t0 = performance.now();
   // A speaker that is still tearing down the previous talkback session drops
   // the next one before a byte goes out. That is intermittent, and provably
@@ -209,13 +216,22 @@ async function streamRecording(run: RunRow, files: string[] | undefined, ids: st
   // safe to try again rather than report a silence nobody asked for.
   let lastErr: unknown;
   for (let attempt = 1; attempt <= TALKBACK_ATTEMPTS; attempt++) {
+    if (interrupted()) return { status: "FAILED", message: "superseded before playback" };
     try {
       const r = await streamToSpeakers(ids, {
         ...(files ? { files } : { file: run.audioPath! }),
         directHosts: directHostsFor(ids),
         rtc: env.talkbackRtc,
+        override: run.source === "EMERGENCY",
+        shouldStop: interrupted,
+        handoffPending: () => (env.talkbackRtcLoops && alertKey() !== null) ||
+          (interrupted() && emergencyPending()),
       });
       const total = r.sent.reduce((a, b) => a + b, 0);
+      if (r.interrupted) return {
+        status: total ? "PARTIAL" : "FAILED",
+        message: `interrupted by a priority change after ${r.sent.join("/")} of ${r.frames} frames`,
+      };
       if (total === 0) return { status: "FAILED", message: "no audio frames transmitted" };
       const retried =
         (attempt > 1 ? ` — after ${attempt - 1} retry` : "") + (r.late.length > 0 ? ` — ${describeLate(r.late)}` : "");
@@ -434,6 +450,8 @@ export async function executeClaimedRun(adapter: ProtectAdapter, runId: number):
   // Emergencies take the speaker immediately rather than queueing behind a
   // bell or announcement. Everything else waits its turn.
   const isEmergency = run.source === "EMERGENCY";
+  const emergencyRecording = isEmergency && run.deliveryMethod === "PROTECT_TALKBACK_AUDIO";
+  if (emergencyRecording) beginOnce(run.id);
   if (isEmergency) forceClaimSpeaker(durationMs);
 
   let outcome: ExecOutcome;
@@ -467,7 +485,9 @@ export async function executeClaimedRun(adapter: ProtectAdapter, runId: number):
     // A failure means nothing is playing; free the speaker immediately. A
     // partial delivery did play, so it keeps the recovery window like a success.
     // "Uncertain" from stored playback is the exception: some rooms are ringing.
-    if (!wasPlayed(outcome.status) && !outcome.stillSounding) releaseSpeaker();
+    if (!wasPlayed(outcome.status) && !outcome.stillSounding) {
+      if (!emergencyPending()) releaseSpeaker();
+    }
     // A stored bell has only just begun when its answers are in — and the last
     // speaker to answer (a second try, a slow one) begins last. Its whole
     // length, then the recovery window, are counted from here.
@@ -477,6 +497,7 @@ export async function executeClaimedRun(adapter: ProtectAdapter, runId: number):
     else if (run.deliveryMethod === "PROTECT_TALKBACK_AUDIO") holdSpeakerFor(TALKBACK_RECOVERY_MS);
   }
 
+  if (emergencyRecording) endOnce(run.id);
   db.update(schema.scheduledRuns)
     .set({
       status: outcome.status,
@@ -513,10 +534,56 @@ export interface ManualTrigger {
   localTime: string;
 }
 
-/**
- * Manual/emergency path — runs in the web process so a dead worker can never
- * block a human-initiated bell. Inserts the run pre-CLAIMED and executes inline.
- */
+// Web and worker share SQLite, but only one process can own a live channel.
+// Offer a recording briefly to the worker. Both sides must win the same
+// conditional update before starting it. Once accepted, never replay on a
+// lost response. A stale offer is never eligible for a later worker restart.
+const OFFER_MS = 600;
+const offered = "Waiting for the playback worker";
+export const WORKER_PLAYING = "Playback worker accepted the recording";
+const runs = schema.scheduledRuns;
+const available = () => and(eq(runs.status, "CLAIMED"), isNull(runs.claimedAt),
+  eq(runs.deliveryMethod, "PROTECT_TALKBACK_AUDIO"), eq(runs.resultMessage, offered));
+
+function takeOffer(id: number, worker: boolean): boolean {
+  const now = Date.now();
+  return db.update(runs).set({ claimedAt: now, resultMessage: worker ? WORKER_PLAYING : null })
+    .where(and(eq(runs.id, id), available(), worker ? gte(runs.createdAt, now - OFFER_MS) : undefined))
+    .run().changes === 1;
+}
+
+export function acceptManualRecordings(adapter: ProtectAdapter, onEmergency: () => void): void {
+  const pending = db.select({ id: runs.id, source: runs.source }).from(runs)
+    .where(and(available(), gte(runs.createdAt, Date.now() - OFFER_MS))).orderBy(asc(runs.id)).all();
+  for (const row of pending) {
+    if (!takeOffer(row.id, true)) continue;
+    if (row.source === "EMERGENCY") onEmergency();
+    void executeClaimedRun(adapter, row.id).catch((err) => {
+      db.update(runs).set({ status: "DELIVERY_UNCERTAIN", executedAt: Date.now(), resultMessage: errorDetail(err) })
+        .where(eq(runs.id, row.id)).run();
+    });
+  }
+}
+
+async function awaitManualRecording(adapter: ProtectAdapter, id: number): Promise<ExecOutcome> {
+  const deadline = Date.now() + OFFER_MS;
+  for (;;) {
+    const row = db.select().from(runs).where(eq(runs.id, id)).get();
+    if (!row) return { status: "DELIVERY_UNCERTAIN", message: "playback record missing" };
+    if (row.status !== "CLAIMED" && row.status !== "EXECUTING") {
+      return { status: row.status, message: row.resultMessage ?? undefined,
+        httpStatus: row.httpStatus ?? undefined, latencyMs: row.latencyMs ?? undefined };
+    }
+    if (row.claimedAt === null && Date.now() >= deadline && takeOffer(id, false)) {
+      return executeClaimedRun(adapter, id);
+    }
+    if (row.claimedAt !== null && Date.now() - Math.max(getSystemState().workerHeartbeatAt ?? 0, row.claimedAt) > 20_000) {
+      return { status: "DELIVERY_UNCERTAIN", message: "worker stopped responding after accepting playback" };
+    }
+    await sleep(row.claimedAt === null ? 25 : 100);
+  }
+}
+
 export async function triggerManualRun(adapter: ProtectAdapter, t: ManualTrigger): Promise<{ runId: number; outcome: ExecOutcome }> {
   const now = Date.now();
   const base = {
@@ -581,7 +648,9 @@ export async function triggerManualRun(adapter: ProtectAdapter, t: ManualTrigger
           targetMacs: JSON.stringify(t.adhoc!.targetMacs),
         };
 
-  const inserted = db.insert(schema.scheduledRuns).values(values).returning({ id: schema.scheduledRuns.id }).get();
-  const outcome = await executeClaimedRun(adapter, inserted.id);
+  const offer = env.talkbackRtc && values.deliveryMethod === "PROTECT_TALKBACK_AUDIO";
+  const inserted = db.insert(runs).values(offer ? { ...values, claimedAt: null, resultMessage: offered } : values)
+    .returning({ id: runs.id }).get();
+  const outcome = offer ? await awaitManualRecording(adapter, inserted.id) : await executeClaimedRun(adapter, inserted.id);
   return { runId: inserted.id, outcome };
 }

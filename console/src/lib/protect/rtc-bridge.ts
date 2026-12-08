@@ -81,6 +81,8 @@ export interface BridgeChannel {
   isOpen(): boolean;
   /** Hands one frame to the channel. Throws if it has closed. */
   send(frame: Buffer): void;
+  /** True while the native transport still has queued bytes. */
+  pending?(): boolean;
   close(): void;
 }
 
@@ -177,6 +179,7 @@ export class RtcBridge {
     peer.channels.add(dc);
     return {
       isOpen: () => open && peer.alive,
+      pending: () => dc.bufferedAmount() > 0,
       send(frame) {
         if (!open || !peer.alive) throw new Error("the speaker's channel has closed");
         // The return value only says whether the frame went out at once or was

@@ -20,7 +20,7 @@ export function EmergencyTiles({ cues }: { cues: CueRow[] }) {
         <h2 className="text-sm font-semibold text-destructive">Emergency</h2>
         <span className="text-xs text-muted-foreground">
           Press and hold to arm, then choose. Repeating alerts keep sounding until someone stops
-          them — including if you close this page. Plays even while bells are paused.
+          them, even if you close this page. Play once leaves any repeating alert active, so it can resume afterward. To replace a repeating alert, choose Repeat until stopped.
         </span>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">

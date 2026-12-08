@@ -17,7 +17,7 @@
  * The same frames, on the same clock, can instead travel over a data channel
  * on the console's WebRTC peer (StreamOptions.rtc, rtc-bridge.ts), which keeps
  * them clear of Protect's five-minute pause. Everything below about encoding,
- * pacing and the lead applies to both; only the arm delay differs.
+ * pacing and the lead applies to both. Startup and drain waits differ.
  *
  * There is no acknowledgement of any kind — the channel is write-only and
  * Protect sends nothing back. A successful return means "we transmitted",
@@ -29,22 +29,10 @@ import { isIPv4 } from "node:net";
 import WebSocket from "ws";
 import { env } from "@/env";
 import { PrivateSession, getPrivateSession } from "./private";
-import { RtcBridge, type BridgeChannel } from "./rtc-bridge";
-
-export const FRAME_MS = 1024 / 24000 * 1000; // 42.667
+import { RtcDelivery, FRAME_MS, LEAD_MS, BRIDGE_ARM_MS, BRIDGE_TAIL_MS } from "./rtc-sessions";
+export { FRAME_MS, LEAD_MS, BRIDGE_ARM_MS };
 export const ARM_MS = 400;
-export const LEAD_MS = 400;
 export const TAIL_MS = 300;
-
-/**
- * The arm delay when the audio travels over the console's data channel
- * (rtc-bridge.ts) instead of Protect's relay. There the channel opens before
- * UniFi Core has asked Protect to start the speaker's session, so the session
- * needs longer to be ready than it does behind an open WebSocket. This is the
- * wait that was heard working on the school's four speakers on 2026-12-07,
- * first words of speech included; nothing shorter has been listened to.
- */
-export const BRIDGE_ARM_MS = 1_600;
 
 /**
  * How long speakers that are already connected wait for a slower one, so the
@@ -58,8 +46,8 @@ export const BRIDGE_ARM_MS = 1_600;
  * measured on the school's four speakers on 2026-11-18
  * (scripts/talkback-hold.ts): at holds of 0.4, 1, 2, 3 and 5 seconds every
  * speaker kept its session and took every frame, and all six beeps were heard
- * at each. The wait here plus ARM_MS stays at less than half the longest hold
- * that was verified. A speaker slower than this starts late on its own clock
+ * at each. Even the longer bridge wait plus this window stays below five
+ * seconds. A speaker slower than this starts late on its own clock
  * and is named in the result; one that fails outright never holds anyone.
  */
 export const SYNC_WAIT_MS = 2_000;
@@ -102,19 +90,28 @@ export class TalkbackError extends Error {
    * every time, and retrying those just delays the error.
    */
   readonly retryable: boolean;
+  readonly sentFrames: number;
 
   constructor(
     message: string,
     readonly transmitted: boolean,
-    options?: { cause?: unknown; retryable?: boolean },
+    options?: { cause?: unknown; retryable?: boolean; sentFrames?: number },
   ) {
     super(message, options);
     this.name = "TalkbackError";
     this.retryable = options?.retryable ?? false;
+    this.sentFrames = options?.sentFrames ?? 0;
   }
 }
 
-export interface StreamOptions {
+interface InterruptOptions {
+  /** A recorded emergency takes over existing channels for its targets. */
+  override?: boolean;
+  /** A replacement is pending in the worker. Keep the link paced briefly. */
+  handoffPending?: () => boolean;
+}
+
+export interface StreamOptions extends InterruptOptions {
   /** Path to any audio file ffmpeg can read. */
   file?: string;
   /**
@@ -154,9 +151,7 @@ export interface StreamOptions {
    */
   armMs?: number;
   /**
-   * Measurement only: polled about every 100ms while waiting and before every
-   * frame; returning true abandons the stream at once, so a test tone gets
-   * off the speakers the moment something real needs them.
+   * Checked during setup, recovery and playback so emergencies can interrupt.
    */
   shouldStop?: () => boolean;
 }
@@ -175,6 +170,7 @@ export interface SpeakerShortfall {
 }
 
 export interface FanOutResult {
+  interrupted?: boolean;
   /** Frames in the encoded audio — what a complete delivery sends each speaker. */
   frames: number;
   /** Frames actually sent, per speaker, in the order the ids were given. */
@@ -202,7 +198,11 @@ export interface FanOutResult {
  */
 export async function streamToSpeakers(speakerIds: string[], opts: StreamOptions): Promise<FanOutResult> {
   const session = getPrivateSession();
-  const route = openRoute(session, opts.rtc);
+  const route = openRoute(session, opts, speakerIds);
+  const stopped = () => {
+    const stop = !!opts.shouldStop?.();
+    return route.bridge?.stopRequested(stop, opts.handoffPending) ?? stop;
+  };
   let frames: Buffer[];
   try {
     // Encode once, fan out — all sockets get identical frames.
@@ -216,8 +216,8 @@ export async function streamToSpeakers(speakerIds: string[], opts: StreamOptions
     throw new TalkbackError("no audio frames produced by ffmpeg", false);
   }
 
-  const armMs = opts.armMs ?? (route.bridge ? BRIDGE_ARM_MS : ARM_MS);
-  const gate = startGate(speakerIds.length, armMs);
+  if (!stopped()) route.bridge?.activate();
+  const gate = startGate(speakerIds.length);
   const sharedStart = gate.start;
   const startedAt: (number | undefined)[] = speakerIds.map(() => undefined);
   const hosts = speakerIds.map((id) => {
@@ -232,20 +232,32 @@ export async function streamToSpeakers(speakerIds: string[], opts: StreamOptions
   const results = await Promise.allSettled(
     speakerIds.map(async (id, i) => {
       const host = hosts[i];
-      let link: Link;
+      let reported = false;
       try {
-        link = await openLink(session, id, route, host !== undefined);
-      } catch (err) {
-        gate.report(false);
-        throw err;
+        for (let attempt = 0; ; attempt++) {
+          if (stopped()) return 0;
+          const link = await openLink(session, id, route, host !== undefined, attempt >= 2);
+          viaBridge[i] = link.bridged;
+          const openedAt = Date.now();
+          const armMs = opts.armMs ?? (link.bridged ? BRIDGE_ARM_MS : ARM_MS);
+          if (!reported) gate.report(true, link.resume ? 0 : armMs);
+          reported = true;
+          const start = link.resume?.next ?? link.resume?.ready ??
+            Math.max(await sharedStart, openedAt + armMs);
+          startedAt[i] = start;
+          try {
+            return await sendOnLink(link, frames, start, stopped, udp && host ? directSink(udp, host) : undefined, opts.handoffPending);
+          } catch (err) {
+            // A channel opening is not acceptance. Retry only this room and
+            // only when no frame was sent. Never replay a partially heard bell.
+            if (!link.bridged || !(err instanceof TalkbackError) || err.transmitted || !err.retryable) throw err;
+            if (attempt >= 1) route.bridgeError ??= "speaker refused two data channels before playback";
+            await waitUnless(SESSION_RECOVERY_MS, stopped);
+          }
+        }
+      } finally {
+        if (!reported) gate.report(false);
       }
-      viaBridge[i] = link.bridged;
-      const openedAt = Date.now();
-      gate.report(true);
-      // A speaker that missed the shared start still gets its full arm delay.
-      const start = Math.max(await sharedStart, openedAt + armMs);
-      startedAt[i] = start;
-      return sendOnLink(link, frames, start, opts.shouldStop, udp && host ? directSink(udp, host) : undefined);
     }),
   );
   try {
@@ -255,8 +267,14 @@ export async function streamToSpeakers(speakerIds: string[], opts: StreamOptions
   }
   // Every channel has been closed by its own sender; this drops the peer.
   route.bridge?.close();
-  const sent = results.map((r) => (r.status === "fulfilled" ? r.value : 0));
-  if (sent.every((n) => n === 0)) throw everySpeakerFailed(results);
+  const sent = results.map((r) => r.status === "fulfilled" ? r.value : r.reason instanceof TalkbackError ? r.reason.sentFrames : 0);
+  const interrupted = stopped();
+  // Retain partial counts for mixed outcomes. If every sender failed,
+  // preserve the aggregate uncertainty and never retry a partial send.
+  if (!results.some(r => r.status === "fulfilled" && r.value > 0)) {
+    if (interrupted && sent.every(n => n === 0)) throw new TalkbackError("interrupted before playback", false);
+    throw everySpeakerFailed(results);
+  }
   const missed: SpeakerShortfall[] = [];
   results.forEach((r, i) => {
     if (r.status === "fulfilled" && r.value >= frames.length) return;
@@ -274,7 +292,7 @@ export async function streamToSpeakers(speakerIds: string[], opts: StreamOptions
   });
   const direct = hosts.filter((h, i) => h !== undefined && sent[i] > 0).length;
   const bridged = viaBridge.filter((b, i) => b && sent[i] > 0).length;
-  return { frames: frames.length, sent, missed, late, direct, bridged, bridgeError: route.bridgeError };
+  return { frames: frames.length, sent, missed, late, direct, bridged, bridgeError: route.bridgeError, ...(interrupted && { interrupted }) };
 }
 
 /**
@@ -287,10 +305,12 @@ interface Link {
   readonly bridged: boolean;
   isOpen(): boolean;
   /** Hands over one frame. Throws if the session has gone. */
-  send(frame: Buffer): void;
+  send(frame: Buffer, nominal: number): void;
+  readonly resume?: { ready: number; next?: number };
   /** Keeps a session that is carrying nothing from looking dead. */
   keepAlive(): void;
-  close(): void;
+  drained?(): boolean;
+  close(handoff?: () => boolean): void;
 }
 
 function socketLink(ws: WebSocket): Link {
@@ -305,74 +325,31 @@ function socketLink(ws: WebSocket): Link {
   };
 }
 
-/**
- * Hands the session one frame for a loop; false when it turned out to be gone.
- *
- * A loop looks at isOpen() and then waits for the frame's moment, so the
- * session can close in between. Protect's relay swallows a frame sent after
- * that; a data channel throws. To a loop both are a dead connection, to be
- * reconnected like any other — not an error that ends this speaker's part
- * while the other rooms carry on without it. (A one-shot stream has nothing
- * to reconnect: there the error stands, and names the shortfall.)
- */
-function sendFrame(link: Link, frame: Buffer): boolean {
-  try {
-    link.send(frame);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function bridgeLink(channel: BridgeChannel): Link {
-  return {
-    bridged: true,
-    isOpen: () => channel.isOpen(),
-    send: (frame) => channel.send(frame),
-    // The peer under the channel keeps itself alive.
-    keepAlive: () => {},
-    close: () => channel.close(),
-  };
-}
-
-/** How one delivery reaches its speakers, and what became of asking for the data channel. */
 interface Route {
-  bridge: RtcBridge | null;
-  /** The first reason a speaker had to use the relay after all. */
+  bridge: RtcDelivery | null;
   bridgeError?: string;
 }
 
-/**
- * Starts connecting the peer straight away when the data channel is wanted, so
- * that it is usually up by the time the audio has been encoded.
- */
-function openRoute(session: PrivateSession, rtc: boolean | undefined): Route {
-  if (!rtc) return { bridge: null };
-  const bridge = new RtcBridge(session);
-  // A failure here is met again, and handled, by the first speaker to ask.
-  void bridge.connected().catch(() => {});
-  return { bridge };
+function openRoute(session: PrivateSession, opts: StreamOptions | LoopOptions, ids: string[]): Route {
+  const targets = opts.override ? ids.filter(id => !opts.directHosts?.has(id)) : undefined;
+  return { bridge: opts.rtc ? new RtcDelivery(session, targets) : null };
 }
 
-/**
- * Opens one speaker's session over the data channel when the delivery asked
- * for it, and over Protect's relay otherwise — or when the data channel could
- * not be had. Falling back is safe: a channel that failed to open has been
- * closed again and was sent nothing, so the speaker cannot play twice; and a
- * bell or an alert must not go unsounded because the newer path was missing.
- *
- * `direct` speakers get their audio as datagrams from this machine, and need
- * the WebSocket only to keep the session armed; they stay on it.
- */
-async function openLink(session: PrivateSession, speakerId: string, route: Route, direct: boolean): Promise<Link> {
-  if (route.bridge && !direct) {
+async function openLink(session: PrivateSession, speakerId: string, route: Route, direct: boolean, relay = false): Promise<Link> {
+  if (route.bridge && !direct && !relay) {
     try {
-      return bridgeLink(await route.bridge.open(speakerId));
+      return await route.bridge.open(speakerId);
     } catch (err) {
+      if (route.bridge.superseded) throw err;
       route.bridgeError ??= (err as Error).message;
     }
   }
   return socketLink(await openTalkbackSocket(session, speakerId));
+}
+
+async function waitUnless(ms: number, stop: () => boolean) {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !stop()) await sleep(Math.min(50, end - Date.now()));
 }
 
 /** Where one speaker's frames go when they bypass Protect. */
@@ -432,7 +409,8 @@ function directSink(udp: dgram.Socket, host: string): DirectSink {
  * A connection that opens after the gate (a slow speaker, or a reconnect much
  * later) simply takes its own arm delay: start = max(shared, openedAt + arm).
  */
-function startGate(speakers: number, armMs: number): { start: Promise<number>; report(opened: boolean): void } {
+function startGate(speakers: number): { start: Promise<number>; report(opened: boolean, arm?: number): void } {
+  let armMs = 0;
   let resolve!: (at: number) => void;
   const start = new Promise<number>((r) => (resolve = r));
   let cap: ReturnType<typeof setTimeout> | undefined;
@@ -444,7 +422,8 @@ function startGate(speakers: number, armMs: number): { start: Promise<number>; r
   if (speakers === 0) go();
   return {
     start,
-    report(opened) {
+    report(opened, arm = 0) {
+      armMs = Math.max(armMs, arm);
       if (opened) cap ??= setTimeout(go, SYNC_WAIT_MS);
       if (++reported >= speakers) go();
     },
@@ -546,7 +525,10 @@ export async function encodeAdts(opts: StreamOptions): Promise<Buffer[]> {
   let stderr = "";
   ff.stdout.on("data", (c: Buffer) => chunks.push(c));
   ff.stderr.on("data", (d) => (stderr += String(d)));
-  const code = await new Promise<number>((res) => ff.on("close", (c) => res(c ?? -1)));
+  const code = await new Promise<number>((res, reject) => {
+    ff.on("error", reject);
+    ff.on("close", (c) => res(c ?? -1));
+  });
   if (code !== 0) throw new Error(`ffmpeg encode failed: ${stderr.slice(0, 300)}`);
   return splitAdts(Buffer.concat(chunks));
 }
@@ -570,10 +552,15 @@ async function openTalkbackSocket(
     const ws = new WebSocket(url, {
       headers: { Cookie: cookie, Origin: `https://${env.protectHost}` },
       rejectUnauthorized: false,
+      handshakeTimeout: 5_000,
     });
     await new Promise<void>((res, rej) => {
       ws.on("open", () => res());
-      ws.on("unexpected-response", (_r, r) => rej(new Error(`talkback WS rejected: HTTP ${r.statusCode}`)));
+      ws.on("unexpected-response", (_r, r) => {
+        r.resume?.();
+        rej(new Error(`talkback WS rejected: HTTP ${r.statusCode}`));
+        ws.close();
+      });
       ws.on("error", rej);
     });
     // Swallow late socket errors: after open, failure shows up as readyState
@@ -618,6 +605,7 @@ async function sendOnLink(
   startAt: number,
   shouldStop?: () => boolean,
   direct?: DirectSink,
+  handoffPending?: () => boolean,
 ): Promise<number> {
   let sent = 0;
   const stopped = (): boolean => shouldStop?.() ?? false;
@@ -626,6 +614,7 @@ async function sendOnLink(
     // Let the NVR arm the device's sink stream; nothing goes out before this.
     // With a stop check the wait is sliced, so a long hold can be abandoned.
     while (!stopped()) {
+      if (link.resume?.next !== undefined || !link.isOpen()) break;
       const arm = startAt - Date.now();
       if (arm <= 0) break;
       await sleep(shouldStop ? Math.min(arm, 100) : arm);
@@ -634,17 +623,22 @@ async function sendOnLink(
       if (stopped() || !link.isOpen()) break;
       const wait = startAt + i * FRAME_MS - LEAD_MS - Date.now();
       if (wait > 0) await sleep(wait);
+      if (stopped() || !link.isOpen()) break;
       if (direct) {
         direct.send(frames[i]);
         if (i > 0 && i % DIRECT_KEEPALIVE_FRAMES === 0) link.keepAlive();
       } else {
-        link.send(frames[i]);
+        link.send(frames[i], startAt + i * FRAME_MS);
       }
       sent++;
     }
     // Abandoned on request: a short count, not a refusal by the speaker.
     if (stopped()) return sent;
-    await sleep(TAIL_MS);
+    const handingOff = handoffPending?.();
+    if (sent > 0 && !handingOff) await waitUnless(link.bridged ? BRIDGE_TAIL_MS : TAIL_MS, stopped);
+    if (sent === frames.length && !stopped() && !handingOff && link.drained && !link.drained()) {
+      throw new Error("channel closed or still had queued audio at the end");
+    }
     // Every direct frame must be accounted for before this counts as sent.
     if (direct) await direct.settled();
     // The session closing during the arm delay is the speaker refusing a second
@@ -663,10 +657,10 @@ async function sendOnLink(
     // Already classified (the refusal above): rewrapping it would drop
     // `retryable`, and the caller's safe retry would never run.
     if (err instanceof TalkbackError) throw err;
-    throw new TalkbackError((err as Error).message, sent > 0, { cause: err });
+    throw new TalkbackError((err as Error).message, sent > 0, { cause: err, retryable: link.bridged && sent === 0, sentFrames: sent });
   } finally {
     try {
-      link.close();
+      link.close(handoffPending);
     } catch {
       /* already closing */
     }
@@ -688,7 +682,9 @@ async function defaultSpeakerId(session: PrivateSession): Promise<string> {
  */
 export const SESSION_RECOVERY_MS = 7_000;
 
-export interface LoopOptions {
+export interface LoopOptions extends InterruptOptions {
+  /** Publish problems while the other rooms are still sounding. */
+  onTrouble?: (speakerId: string, problem: string | null) => void;
   /** One cycle's audio — spliced in order, exactly like StreamOptions.files. */
   files: string[];
   /** Silence between cycles, rendered INSIDE the stream (0 = back to back). */
@@ -696,9 +692,8 @@ export interface LoopOptions {
   /** Epoch ms. No new cycle starts at or past this; the current one finishes. */
   until: number;
   /**
-   * Checked before every frame (~every 43ms). Returning true stops the stream
-   * almost immediately — this is what makes a Stop button actually silence a
-   * speaker, which one-shot deliveries can never do.
+   * Checked at frame boundaries and during setup and recovery. Audio already
+   * queued at the speaker may still play after Stop.
    */
   shouldStop: () => boolean;
   /**
@@ -753,7 +748,7 @@ const LOOP_MAX_CONSECUTIVE_FAILURES = 4;
  */
 export async function streamLoopToSpeakers(speakerIds: string[], opts: LoopOptions): Promise<LoopResult> {
   const session = getPrivateSession();
-  const route = openRoute(session, opts.rtc);
+  const route = openRoute(session, opts, speakerIds);
   let cycleFrames: Buffer[];
   let gapFrames: Buffer[] = [];
   try {
@@ -770,8 +765,8 @@ export async function streamLoopToSpeakers(speakerIds: string[], opts: LoopOptio
     throw new TalkbackError("no audio frames produced by ffmpeg", false);
   }
 
-  const armMs = route.bridge ? BRIDGE_ARM_MS : ARM_MS;
-  const gate = startGate(speakerIds.length, armMs);
+  if (!opts.shouldStop() && Date.now() < opts.until) route.bridge?.activate();
+  const gate = startGate(speakerIds.length);
   const hosts = speakerIds.map((id) => {
     const host = opts.directHosts?.get(id);
     return host !== undefined && isIPv4(host) ? host : undefined;
@@ -788,7 +783,7 @@ export async function streamLoopToSpeakers(speakerIds: string[], opts: LoopOptio
         gapFrames,
         opts,
         gate,
-        { route, armMs },
+        route,
         udp && host ? { udp, host } : undefined,
       );
     }),
@@ -807,7 +802,7 @@ export async function streamLoopToSpeakers(speakerIds: string[], opts: LoopOptio
     const err = r.reason as Error;
     missed.push({
       speakerId: speakerIds[i],
-      partial: err instanceof TalkbackError ? err.transmitted : false,
+      partial: err instanceof TalkbackError ? err.transmitted : true,
       error: err?.message,
     });
   });
@@ -829,7 +824,7 @@ async function loopOneSpeaker(
   gapFrames: Buffer[],
   opts: LoopOptions,
   gate: ReturnType<typeof startGate>,
-  via: { route: Route; armMs: number },
+  route: Route,
   directTo?: { udp: dgram.Socket; host: string },
 ): Promise<LoopResult> {
   // Direct until the OS refuses a send; from then on this speaker is relayed.
@@ -845,76 +840,76 @@ async function loopOneSpeaker(
   // Only the first connection attempt counts towards the shared start; later
   // ones are reconnects, long after everyone else began.
   let firstAttempt = true;
-  const reportFirst = (opened: boolean): void => {
+  const reportFirst = (opened: boolean, arm = 0): void => {
     if (!firstAttempt) return;
     firstAttempt = false;
-    gate.report(opened);
+    gate.report(opened, arm);
   };
 
-  const done = () => {
-    if (opts.shouldStop()) {
-      ended = "stopped";
-      return true;
+  const stopped = () => {
+    const stop = opts.shouldStop();
+    if (route.bridge?.stopRequested(stop, opts.handoffPending) ?? stop) ended = "stopped";
+    return ended === "stopped";
+  };
+  const done = () => stopped() || Date.now() >= opts.until;
+  let bridgeFailures = 0;
+  let trouble: string | null = null;
+  const failed = async (reason: string) => {
+    reportFirst(false);
+    trouble = reason;
+    opts.onTrouble?.(speakerId, reason);
+    consecutiveFailures++;
+    // A repeating RTC delivery must keep trying the missing room while the
+    // others play. Bound retries by the alert deadline and make Stop prompt.
+    if (!route.bridge && consecutiveFailures >= LOOP_MAX_CONSECUTIVE_FAILURES) {
+      throw new TalkbackError(reason, frames > 0, { retryable: frames === 0 });
     }
-    return Date.now() >= opts.until;
+    reconnects++;
+    await waitUnless(SESSION_RECOVERY_MS, done);
   };
 
   while (!done()) {
     let link: Link;
     try {
-      link = await openLink(session, speakerId, via.route, directTo !== undefined);
+      link = await openLink(session, speakerId, route, directTo !== undefined, bridgeFailures >= 2);
     } catch (err) {
-      reportFirst(false);
-      if (++consecutiveFailures >= LOOP_MAX_CONSECUTIVE_FAILURES) {
-        throw new TalkbackError(
-          `could not (re)establish the talkback session after ${consecutiveFailures} attempts: ${(err as Error).message}`,
-          frames > 0,
-          { cause: err, retryable: frames === 0 },
-        );
-      }
-      await sleep(SESSION_RECOVERY_MS);
+      if (stopped()) break;
+      await failed("could not open talkback: " + (err as Error).message);
       continue;
     }
 
     const openedAt = Date.now();
     bridged = link.bridged;
-    reportFirst(true);
-    let socketDied = false;
+    const armMs = bridged ? BRIDGE_ARM_MS : ARM_MS;
+    reportFirst(true, link.resume ? 0 : armMs);
+    let failure: string | null = null;
     try {
-      // Every speaker's first connection starts at the shared moment, so the
-      // building hears one announcement rather than four a fraction apart. A
-      // reconnect finds that moment long past and just takes its arm delay.
-      // Waited in slices: Stop must not sit behind a slow speaker.
       let shared: number | undefined;
-      const sharedKnown = gate.start.then((at) => {
-        shared = at;
-      });
-      while (shared === undefined && !done()) await Promise.race([sharedKnown, sleep(100)]);
-      // Pacing restarts per connection: frame index i against this socket's t0.
-      const t0 = Math.max(shared ?? 0, openedAt + via.armMs);
-      while (!done()) {
-        const arm = t0 - Date.now();
-        if (arm <= 0) break;
-        await sleep(Math.min(arm, 100));
+      const sharedKnown = gate.start.then((at) => { shared = at; });
+      while (!link.resume && shared === undefined && !done()) await Promise.race([sharedKnown, sleep(50)]);
+      const t0 = link.resume?.next ?? link.resume?.ready ?? Math.max(shared ?? 0, openedAt + armMs);
+      if (link.resume?.next === undefined) {
+        await waitUnless(t0 - Date.now(), () => done() || !link.isOpen());
       }
       let i = 0;
       const sendPaced = async (frame: Buffer): Promise<boolean> => {
-        if (!link.isOpen()) return false;
-        const wait = t0 + i * FRAME_MS - LEAD_MS - Date.now();
+        if (!link.isOpen()) throw new Error("speaker channel closed");
+        const nominal = t0 + i * FRAME_MS;
+        const wait = nominal - LEAD_MS - Date.now();
         if (wait > 0) await sleep(wait);
+        // Both the owner and the channel can change while this timer sleeps.
+        if (stopped()) return false;
+        if (!link.isOpen()) throw new Error("speaker channel closed");
         if (sink) {
           try {
             sink.send(frame);
-            // The socket carries nothing while audio goes direct; keep it alive.
             if (i > 0 && i % DIRECT_KEEPALIVE_FRAMES === 0) link.keepAlive();
           } catch {
-            // An earlier direct frame was refused. This one, and the rest, go
-            // through Protect — never both ways for the same frame.
             sink = null;
-            if (!sendFrame(link, frame)) return false;
+            link.send(frame, nominal);
           }
-        } else if (!sendFrame(link, frame)) {
-          return false;
+        } else {
+          link.send(frame, nominal);
         }
         i++;
         frames++;
@@ -922,75 +917,47 @@ async function loopOneSpeaker(
       };
 
       streaming: while (!done()) {
-        // A cycle is atomic: interrupted ones are restarted, never resumed
-        // part-way, so the announcement at its head is never skipped.
-        const framesBefore = frames;
-        for (const frame of cycleFrames) {
-          if (opts.shouldStop()) {
-            ended = "stopped";
-            break streaming;
-          }
-          if (!(await sendPaced(frame))) {
-            socketDied = true;
-            frames = framesBefore; // the partial cycle replays after reconnect
-            break streaming;
-          }
-        }
+        // Restart a broken cycle at its announcement. Keep the number of
+        // frames already handed off, even if this cycle never finished.
+        for (const frame of cycleFrames) if (!(await sendPaced(frame))) break streaming;
         cycles++;
         consecutiveFailures = 0;
-        // The between-repetitions gap, skipped when nothing follows it.
-        if (gapFrames.length > 0 && !done()) {
-          for (const frame of gapFrames) {
-            if (opts.shouldStop()) {
-              ended = "stopped";
-              break streaming;
-            }
-            if (Date.now() >= opts.until) break;
-            if (!(await sendPaced(frame))) {
-              // Dying during silence loses nothing worth replaying.
-              socketDied = true;
-              break streaming;
-            }
-          }
+        bridgeFailures = 0;
+        if (trouble) {
+          trouble = null;
+          opts.onTrouble?.(speakerId, null);
+        }
+        for (const frame of gapFrames) {
+          if (done() || !(await sendPaced(frame))) break streaming;
         }
       }
-      if (!socketDied) {
-        await sleep(TAIL_MS);
-        // The OS answers for a datagram after send() returns, so a refusal of
-        // the last ones has had no later frame to surface on (which is what
-        // moves a speaker to the relay mid-stream). Look before calling this
-        // speaker done: a refusal here makes it a shortfall, named like any
-        // other, instead of a clean run with the ending missing.
-        if (sink) await sink.settled();
+      await waitUnless(bridged ? BRIDGE_TAIL_MS : TAIL_MS, stopped);
+      if (!stopped() && link.drained && !link.drained()) {
+        throw new Error("channel closed or still had queued audio at the end");
       }
+    } catch (err) {
+      failure = (err as Error).message;
     } finally {
-      try {
-        link.close();
-      } catch {
-        /* already closing */
-      }
+      link.close(opts.handoffPending);
     }
-
-    if (!socketDied) break; // clean end: deadline reached or stopped
-
-    if (++consecutiveFailures >= LOOP_MAX_CONSECUTIVE_FAILURES) {
-      throw new TalkbackError(
-        `the talkback session kept dying (${consecutiveFailures} times in a row) — giving up`,
-        frames > 0,
-        { retryable: frames === 0 },
-      );
+    // An asynchronous direct-send refusal must still surface on a clean exit.
+    if (sink) await sink.settled();
+    if (!failure || stopped()) break;
+    if (bridged && ++bridgeFailures >= 2) {
+      route.bridgeError ??= "repeated speaker channel failures";
     }
-    reconnects++;
-    await sleep(SESSION_RECOVERY_MS);
+    await failed(failure);
   }
 
   // Never got as far as a first attempt (stopped before it began): still
   // counted, or the others would wait out the full sync window for nobody.
   reportFirst(false);
 
-  // Zero cycles with a clean exit means the deadline or an abort arrived
-  // before anything went out — a caller decision, not an error. Refusals and
-  // dead sockets already threw above via the consecutive-failure cap.
+  // A deadline during recovery must never turn a silent room into success.
+  // A deliberate Stop before playback is a cancellation, not a refusal.
+  if (trouble || (!stopped() && cycles === 0)) {
+    throw new TalkbackError(trouble ?? "deadline passed before a complete cycle", frames > 0);
+  }
   return {
     cycles,
     frames,

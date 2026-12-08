@@ -6,8 +6,7 @@ machine on the school LAN, so bells keep ringing when the internet doesn't.
 
 Two supervised processes share one SQLite database:
 
-- **web** — Next.js app (staff UI, manual/emergency playback in-process so a
-  dead worker can never block a human-initiated bell)
+- **web** — Next.js staff UI and manual playback, with a worker handoff for WebRTC recordings
 - **worker** — scheduler (claim loop 1s, health poll 30s, firmware watch 1h,
   horizon re-materialize 6h, daily backup + pruning)
 
@@ -35,19 +34,36 @@ Playback goes through UniFi Protect three ways:
   alerts and drill sounds have their own switch,
   `PROTECT_TALKBACK_DIRECT_LOOPS`, to be turned on after a practice drill has
   been heard playing that way.
-  With `PROTECT_TALKBACK_RTC=true` the frames travel over a WebRTC data
-  channel to the console instead (`src/lib/protect/rtc-bridge.ts`). UniFi Core
-  bridges that channel to the speaker in native code, outside Protect's main
-  thread, so the five-minute pause cannot reach the audio — and the console is
-  still the sender, which Protect 7.4 requires and direct audio cannot offer.
-  One peer is set up per delivery, with one channel per speaker; if the peer
-  cannot be had, the delivery is relayed through Protect as before, Activity
-  says why, and the next five minutes of deliveries skip the attempt. The
-  calls are undocumented: after a UniFi OS or Protect update run
-  `npx tsx scripts/talkback-rtc.ts` (silent, involves no speaker) and listen
-  to one announcement. Repeating alerts and drill sounds have their own
-  switch, `PROTECT_TALKBACK_RTC_LOOPS`. Data channels only — a media track
-  requested on this peer once hung UniFi Core until its watchdog restarted it.
+  With `PROTECT_TALKBACK_RTC=true`, streamed recordings use UniFi Core’s
+  WebRTC data channels. `PROTECT_TALKBACK_RTC_LOOPS=true` separately enables
+  repeating recorded alerts and drills. Both default to off. Use data channels
+  only. A media track previously stalled Core until its watchdog restarted it.
+
+  The worker owns the open channels. A recorded emergency can switch the
+  source on overlapping WebRTC targets without reconnecting or sending a
+  second opening burst. New targets need setup. Stored sounds, native speech,
+  webhooks and relay sessions have no transferable WebRTC channel.
+
+  The sender waits 2.25 seconds on a fresh channel, sends about 400 ms ahead
+  and allows 950 ms for the ending to drain. Queued sound can still be heard
+  after Stop or replacement. During a switch the old source can continue for
+  up to 250 ms while the new recording encodes. If that takes longer, the
+  sender can fill the gap with silence for up to four seconds. A slow encode,
+  a disconnected room or a fresh connection can therefore delay the start.
+
+  A failed peer or unopened channel falls back to Protect’s relay, where
+  stutter can return. A peer setup failure also suppresses new attempts for
+  five minutes. If a channel opens and then refuses audio, the sender retries
+  that room once before using the relay. A partially sent one-time recording
+  is never automatically replayed. A repeating stream retries the interrupted
+  cycle from its beginning, including the drill announcement. Activity shows
+  rooms in recovery. A completed send cannot confirm sound in the room.
+
+  The bridge is undocumented. After a UniFi OS, Protect or speaker update,
+  recheck compatibility. `npx tsx scripts/talkback-rtc.ts` checks signalling
+  only. Before enabling emergency use, verify audible beginnings and endings,
+  a fresh start during collection, both interruption buttons, Stop, immediate
+  reuse, a lost room and a full-length drill on the actual console.
 
 **Bells from the speakers' own storage** (`PROTECT_STORED_PLAYBACK=true`,
 Protect 7.4 or later, off by default). A scheduled bell that is an uploaded
@@ -120,10 +136,8 @@ refused, and a delay that would overlap the following bell is refused.
 The adjacent pause control can resume at a specific school-clock time as well
 as after a duration or at the end of the day.
 
-Readiness includes a five-second heartbeat from the scheduler claim loop. This
-is deliberately separate from Protect connectivity: manual announcements run
-in the web process, so the speakers can be reachable while unattended bells
-are not running. Staff see “Today is ready” or a direct support message rather
+Readiness includes a five-second worker heartbeat. The web process can still
+reach Protect for manual announcements when unattended bells are unavailable. Staff see “Today is ready” or a direct support message rather
 than internal worker or materialization terminology.
 
 Staff can also **record a spoken announcement in the browser** (Announcements →
@@ -255,12 +269,19 @@ length when known). Priority is explicit:
 | Scheduled bell | Waits up to 15s for the speaker. **Stood down entirely while an alert or a drill is running** — a class bell mid-lockdown reads as "all clear". Recorded as skipped, with the reason. |
 | Manual / announcement | Waits 4s, then reports "speaker busy". **Refused outright while an alert or drill is running**, with a message naming it. |
 
-One-shot deliveries (bells, single announcements) still cannot be cut off once
-sent — Protect exposes no stop command for audio the device already holds.
-Continuous streams are the exception: the console is still feeding them, so
-stopping the feed silences the speaker within ~0.5s. Preemption of one-shots
-means the emergency is sent first and keeps trying, not that in-flight audio is
-silenced.
+When WebRTC recordings are enabled, the web process offers each manual
+recording to the worker through SQLite. An independent 50 ms poll handles
+these offers and new repeating alerts even during scheduled playback. If
+unclaimed after 600 ms, the web process can claim the recording itself.
+Only one process wins. A worker that already accepted the recording is
+never bypassed with a duplicate send. Playback in a separate process cannot
+reuse the worker’s channels.
+
+A new repeating alert replaces the previous one. An emergency **Play once**
+temporarily interrupts streamed audio. An existing repeat resumes from its
+beginning if it is still active, with its original expiry. Stopping or replacing
+that repeat during the interruption takes priority. An interrupted drill or
+ordinary recording does not resume.
 
 ## Setup
 

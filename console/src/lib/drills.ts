@@ -37,7 +37,6 @@ import {
 import { TalkbackError, streamLoopToSpeakers } from "@/lib/protect/talkback";
 import {
   executeClaimedRun,
-  audioPathForCue,
   audioPathsForCue,
   describeBridged,
   describeDirect,
@@ -46,6 +45,7 @@ import {
   wasPlayed,
 } from "@/lib/scheduler/executor";
 import { isTalkback } from "@/lib/delivery";
+import { emergencyPending, reportStreamTrouble } from "@/lib/scheduler/priority";
 import { env } from "@/env";
 import { localDateTimeParts } from "@/lib/scheduler/time";
 import { resolveTargetMacs } from "@/lib/zones";
@@ -516,7 +516,9 @@ function startPhaseStream(
       files: [...tagPaths, ...soundPaths],
       gapSeconds: 0,
       until: endsAt,
-      shouldStop: () => !stillThisPhase(),
+      shouldStop: () => !stillThisPhase() || emergencyPending(),
+      handoffPending: () => env.talkbackRtcLoops && emergencyPending(),
+      onTrouble: reportStreamTrouble(run.id),
       directHosts: directHostsFor(ids, env.talkbackDirectLoops),
       rtc: env.talkbackRtcLoops,
     });
@@ -543,14 +545,14 @@ function startPhaseStream(
       targetId: run.id,
       detail: { cue: cue.name, cycles: r.cycles, reconnects: r.reconnects, ended: r.ended },
     });
-    releaseSpeaker(TALKBACK_RECOVERY_MS);
+    if (!emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
     if (r.ended === "until" && stillThisPhase()) {
       advancePastStep(getSystemState().drillStepIndex ?? 0, Date.now());
     }
   })()
     .catch((err: unknown) => {
       finishRun("FAILED", ((err as Error).message ?? "stream failed").slice(0, 300));
-      releaseSpeaker(TALKBACK_RECOVERY_MS);
+      if (!emergencyPending()) releaseSpeaker(TALKBACK_RECOVERY_MS);
       if (stillThisPhase()) {
         stopDrill(
           null,
@@ -592,7 +594,7 @@ export async function tickDrill(adapter: ProtectAdapter, now = Date.now()): Prom
     return "aborted";
   }
 
-  let idx = s.drillStepIndex ?? 0;
+  const idx = s.drillStepIndex ?? 0;
   if (idx >= steps.length) {
     finishDrill(sequenceId, s.drillStartedBy);
     return "finished";
