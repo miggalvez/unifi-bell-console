@@ -87,7 +87,7 @@ const { updateSystemState, getSystemState } = await import("@/lib/state");
 const { triggerManualRun } = await import("@/lib/scheduler/executor");
 const { priorityPoll } = await import("@/lib/scheduler/priority-poll");
 const { seedSpeaker, seedUser, fakeProtectAdapter } = await import("./helpers");
-const { streamToSpeakers, streamLoopToSpeakers } = await import("@/lib/protect/talkback");
+const { streamToSpeakers, streamLoopToSpeakers, BRIDGE_ARM_MS } = await import("@/lib/protect/talkback");
 
 const userId = seedUser();
 beforeEach(() => {
@@ -168,7 +168,8 @@ it("keeps manual playback, two successive repeating alerts and Stop on the worke
     audioFile: { name: "first", path: "first.mp3" },
   });
   poll();
-  await vi.advanceTimersByTimeAsync(2410);
+  // Interrupt during the first recording, 160 ms into its playback.
+  await vi.advanceTimersByTimeAsync(BRIDGE_ARM_MS + 160);
   sim.encodeMs = 50;
   startAlert({ cueId: second.id, userId });
   poll();

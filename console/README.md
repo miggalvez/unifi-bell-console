@@ -44,7 +44,7 @@ Playback goes through UniFi Protect three ways:
   second opening burst. New targets need setup. Stored sounds, native speech,
   webhooks and relay sessions have no transferable WebRTC channel.
 
-  The sender waits 2.25 seconds on a fresh channel, sends about 400 ms ahead
+  The sender waits one second on a fresh channel, sends about 400 ms ahead
   and allows 950 ms for the ending to drain. Queued sound can still be heard
   after Stop or replacement. During a switch the old source can continue for
   up to 250 ms while the new recording encodes. If that takes longer, the

@@ -143,7 +143,7 @@ vi.mock("@/lib/protect/rtc-bridge", () => ({
   },
 }));
 
-const { streamToSpeakers, streamLoopToSpeakers, TalkbackError, ARM_MS, BRIDGE_ARM_MS } = await import(
+const { streamToSpeakers, streamLoopToSpeakers, TalkbackError, BRIDGE_ARM_MS } = await import(
   "@/lib/protect/talkback"
 );
 
@@ -192,12 +192,17 @@ describe("streamToSpeakers over the console's data channel", () => {
     expect(seams.bridgesClosed).toBe(1);
   });
 
-  it("waits the longer arm delay that was heard working on this path", async () => {
+  it("waits one second before the first frame on a fresh WebRTC channel", async () => {
     reset();
-    await streamToSpeakers(["hall"], { beeps: 1, rtc: true });
-    const waited = seams.channelFirstSendAt.get("hall")! - seams.channelOpenedAt.get("hall")!;
-    expect(BRIDGE_ARM_MS).toBeGreaterThan(ARM_MS);
-    expect(waited).toBeGreaterThanOrEqual(BRIDGE_ARM_MS - 5);
+    vi.useFakeTimers();
+    try {
+      const delivery = streamToSpeakers(["hall"], { beeps: 1, rtc: true });
+      await vi.runAllTimersAsync();
+      await delivery;
+      expect(seams.channelFirstSendAt.get("hall")! - seams.channelOpenedAt.get("hall")!).toBe(1_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("no peer to be had: everything is relayed through Protect, and the result says why", async () => {

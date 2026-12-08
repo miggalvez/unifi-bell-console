@@ -25,6 +25,7 @@ const seams = vi.hoisted(() => ({
   channelNeverOpens: new Set<string>(),
   channelClosesInstead: new Set<string>(),
   cleanups: 0,
+  deferCloseEvents: false,
 }));
 
 vi.mock("ws", async () => {
@@ -127,6 +128,7 @@ vi.mock("node-datachannel", () => {
         },
         close: () => {
           channel.closed = true;
+          if (!seams.deferCloseEvents) queueMicrotask(onClosed);
         },
       };
     }
@@ -135,6 +137,7 @@ vi.mock("node-datachannel", () => {
     }
     close(): void {
       this.record.closed = true;
+      if (!seams.deferCloseEvents) queueMicrotask(() => this.onState("closed"));
     }
   }
   return { PeerConnection: FakePeer, cleanup: () => seams.cleanups++ };
@@ -162,6 +165,7 @@ function fakeSession() {
 const label = (id: string) => `tcp:/proxy/protect/api/tcp/talkback?speaker=${id}`;
 
 beforeEach(() => {
+  seams.deferCloseEvents = false;
   seams.signalling = "ok";
   seams.sockets.length = 0;
   seams.peers.length = 0;
@@ -381,7 +385,7 @@ describe("ending the delivery", () => {
     bridge.close();
     bridge.close();
     const peer = seams.peers[0];
-    expect(peer.channels.filter((c) => c.label !== "placeholder").every((c) => c.closed)).toBe(true);
+    expect(peer.channels.every((c) => c.closed)).toBe(true);
     expect(peer.closed).toBe(true);
     expect(seams.sockets[0].closed).toBe(true);
     // And it cannot be used afterwards.
@@ -404,9 +408,21 @@ describe("ending the delivery", () => {
     next.close();
   });
 
-  it("a script can stop the library's threads so that it exits", async () => {
+  it("waits for native close notifications from every channel and peer before cleaning up", async () => {
+    const bridge = new RtcBridge(fakeSession().session);
+    const speaker = await bridge.open("hall");
+    seams.deferCloseEvents = true;
+    speaker.close();
+    bridge.close();
     const before = seams.cleanups;
-    await shutdownRtc();
+    const stopping = shutdownRtc();
+    const peer = seams.peers[0];
+    peer.setState("closed");
+    peer.channels.find((c) => c.label === label("hall"))!.fireClosed();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(seams.cleanups).toBe(before);
+    peer.channels.find((c) => c.label === "placeholder")!.fireClosed();
+    await stopping;
     expect(seams.cleanups).toBe(before + 1);
   });
 });

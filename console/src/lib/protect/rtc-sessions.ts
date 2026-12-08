@@ -3,7 +3,7 @@ import { RtcBridge, type BridgeChannel } from "./rtc-bridge";
 
 export const FRAME_MS = 1024 / 24000 * 1000;
 export const LEAD_MS = 400;
-export const BRIDGE_ARM_MS = 2250;
+export const BRIDGE_ARM_MS = 1_000;
 export const BRIDGE_TAIL_MS = 950;
 
 // One silent AAC-LC ADTS frame (ffmpeg, mono, 24 kHz). Keep an already

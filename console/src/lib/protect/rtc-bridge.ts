@@ -89,6 +89,20 @@ export interface BridgeChannel {
 type Lib = typeof import("node-datachannel");
 
 let libLoading: Promise<Lib> | null = null;
+let stopping: Promise<void> | undefined;
+
+// close() starts native teardown. Keep each wrapper reachable until its
+// close notification, including channels that never finished opening.
+const nativeHandles = new Map<PeerConnection | DataChannel, Promise<void>>();
+
+function trackNativeHandle(handle: PeerConnection | DataChannel): () => void {
+  const closed = Promise.withResolvers<void>();
+  nativeHandles.set(handle, closed.promise);
+  return () => {
+    nativeHandles.delete(handle);
+    closed.resolve();
+  };
+}
 
 /**
  * Loaded only when a delivery asks for it: the library is native code, and a
@@ -143,6 +157,7 @@ export class RtcBridge {
    */
   async open(speakerId: string): Promise<BridgeChannel> {
     const peer = await this.peer();
+    if (this.closed || stopping) throw new RtcUnavailable("the delivery has already ended");
     let dc: DataChannel;
     try {
       dc = peer.pc.createDataChannel(`tcp:/proxy/protect/api/tcp/talkback?speaker=${encodeURIComponent(speakerId)}`);
@@ -156,15 +171,15 @@ export class RtcBridge {
           () => reject(new Error(`the speaker's channel did not open within ${RTC_CHANNEL_OPEN_MS / 1000}s`)),
           RTC_CHANNEL_OPEN_MS,
         );
+        trackChannel(peer, dc, () => {
+          clearTimeout(timer);
+          open = false;
+          reject(new Error("the speaker's channel closed before it opened"));
+        });
         dc.onOpen(() => {
           clearTimeout(timer);
           open = true;
           resolve();
-        });
-        dc.onClosed(() => {
-          clearTimeout(timer);
-          open = false;
-          reject(new Error("the speaker's channel closed before it opened"));
         });
         dc.onError((message) => {
           clearTimeout(timer);
@@ -173,10 +188,9 @@ export class RtcBridge {
         });
       });
     } catch (err) {
-      closeQuietly(dc);
+      closeChannel(peer, dc);
       throw err;
     }
-    peer.channels.add(dc);
     return {
       isOpen: () => open && peer.alive,
       pending: () => dc.bufferedAmount() > 0,
@@ -188,8 +202,7 @@ export class RtcBridge {
       },
       close() {
         open = false;
-        peer.channels.delete(dc);
-        closeQuietly(dc);
+        closeChannel(peer, dc);
       },
     };
   }
@@ -295,6 +308,7 @@ async function signIn<T>(
 
 function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Peer> {
   return new Promise<Peer>((resolve, reject) => {
+    if (stopping) throw new RtcUnavailable("WebRTC is shutting down");
     // No ICE servers: this only ever runs on the console's own network, and
     // the console is reached at its own address.
     const pc = new lib.PeerConnection("bell-console", { iceServers: [] });
@@ -399,7 +413,7 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
     });
 
     pc.onGatheringStateChange((state) => {
-      if (state !== "complete" || offer !== null) return;
+      if (settled || state !== "complete" || offer !== null) return;
       const sdp = pc.localDescription()?.sdp;
       if (!sdp) {
         fail(new Error("could not build a WebRTC offer"));
@@ -408,7 +422,9 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
       offer = sdp;
       sendOffer();
     });
+    const peerClosed = trackNativeHandle(pc);
     pc.onStateChange((state) => {
+      if (state === "closed") peerClosed();
       if (state === "connected") {
         if (settled) return;
         settled = true;
@@ -429,7 +445,7 @@ function connectPeer(lib: Lib, cookie: string, csrf: string | null): Promise<Pee
 
     try {
       // Creating a channel is what starts the negotiation.
-      pc.createDataChannel("placeholder");
+      trackChannel(peer, pc.createDataChannel("placeholder"));
     } catch (err) {
       fail(err as Error);
     }
@@ -450,10 +466,23 @@ function closeQuietly(target: { close(): void }): void {
   }
 }
 
+function trackChannel(peer: Peer, dc: DataChannel, onClosed?: () => void): void {
+  const closed = trackNativeHandle(dc);
+  peer.channels.add(dc);
+  dc.onClosed(() => {
+    peer.channels.delete(dc);
+    closed();
+    onClosed?.();
+  });
+}
+
+function closeChannel(peer: Peer, dc: DataChannel): void {
+  if (peer.channels.delete(dc)) closeQuietly(dc);
+}
+
 function dropPeer(peer: Peer): void {
   peer.alive = false;
-  for (const dc of peer.channels) closeQuietly(dc);
-  peer.channels.clear();
+  for (const dc of peer.channels) closeChannel(peer, dc);
   // A socket that is still connecting throws from close() into an "error"
   // event; make sure something is listening.
   peer.ws.on("error", () => {});
@@ -462,14 +491,25 @@ function dropPeer(peer: Peer): void {
 }
 
 /**
- * Stops the library's background threads so a short-lived script can exit.
- * The worker never needs it.
+ * After a script closes its bridges, wait for native close callbacks before
+ * stopping the process-wide library. The worker reuses it between deliveries.
  */
-export async function shutdownRtc(): Promise<void> {
-  if (!libLoading) return;
+export function shutdownRtc(): Promise<void> {
+  if (!libLoading) return Promise.resolve();
+  return stopping ??= stopLib(libLoading);
+}
+
+async function stopLib(loading: Promise<Lib>): Promise<void> {
+  const lib = await loading.catch(() => null);
+  if (!lib) return;
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(() => timeout.reject(
+    new Error(`WebRTC shutdown timed out waiting for ${nativeHandles.size} native close notifications`),
+  ), 5_000);
   try {
-    (await libLoading).cleanup();
-  } catch {
-    /* never loaded, or already stopped */
+    await Promise.race([Promise.all(nativeHandles.values()), timeout.promise]);
+    lib.cleanup();
+  } finally {
+    clearTimeout(timer);
   }
 }
