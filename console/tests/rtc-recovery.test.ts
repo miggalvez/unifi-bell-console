@@ -227,6 +227,25 @@ it("a replaced room sends no further frames and cannot reconnect or release the 
   expect(sim.stops.sort()).toEqual(["a", "b"]);
 });
 
+it("a second delivery leaves a room alone while another delivery is sounding in it", async () => {
+  const sounding = streamLoopToSpeakers(["a", "b"], {
+    rtc: true, files: ["first"], until: Date.now() + 12_000, shouldStop: () => false,
+  });
+  await vi.advanceTimersByTimeAsync(2500);
+  const refused = expect(streamToSpeakers(["a"], { rtc: true, file: "second" })).rejects.toThrow("speaker already in use");
+  await vi.advanceTimersByTimeAsync(1000);
+  await refused;
+  // No relay session on top of the open channel, and no release of the room
+  // from under the delivery that owns it.
+  expect(sim.relayed).toEqual([]);
+  expect(sim.stops).toEqual([]);
+  await vi.advanceTimersByTimeAsync(14_000);
+  expect((await sounding).missed).toEqual([]);
+  expect(sim.trace.some(p => p.id === "a" && p.tag === 2)).toBe(false);
+  expect(sim.attempts).toEqual(["a", "b"]);
+  expect(sim.stops.sort()).toEqual(["a", "b"]);
+});
+
 it("logs an unconfirmed stop and lets the next use proceed after its lease expires", async () => {
   const session = getPrivateSession();
   const room = await claimRtcStream("lost", session, () => {});
