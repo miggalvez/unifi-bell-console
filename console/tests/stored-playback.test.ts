@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,11 +6,11 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { db, schema, sqlite } from "@/lib/db/client";
 import type { ProtectAdapter } from "@/lib/protect/adapter";
-import type { PrivateSpeaker, RingtoneFile } from "@/lib/protect/private";
+import { PrivateSession, type PrivateSpeaker, type RingtoneFile } from "@/lib/protect/private";
 import { streamToSpeakers, TalkbackError } from "@/lib/protect/talkback";
 import { executeClaimedRun, triggerManualRun } from "@/lib/scheduler/executor";
 import { TALKBACK_RECOVERY_MS } from "@/lib/speaker-lock";
-import { getSystemState, setSetting, updateSystemState } from "@/lib/state";
+import { getSetting, getSystemState, setSetting, updateSystemState } from "@/lib/state";
 import {
   COPIES_SETTING,
   classifyAnswer,
@@ -235,6 +235,80 @@ describe("a claimed bell when emergency priority changes", () => {
     }
     expect((await executeClaimedRun(adapter, bellRun())).status).toBe("SUCCESS");
     expect(adapter.playStoredAudio).toHaveBeenCalledTimes(2);
+  });
+});
+
+// A data-channel stream records which delivery holds each speaker, and Protect
+// keeps that speaker's stream open until it is told to stop. A stream whose
+// process died leaves both behind. With either WebRTC switch on, the next bell
+// clears them first, and whatever Protect answers, the bell still rings.
+describe("a stored bell for a speaker an earlier data-channel stream left claimed", () => {
+  const claimKey = `rtcStreamOwner/${HALL}`;
+  const leftBehind = { token: "left-by-an-earlier-stream" };
+  let stop: MockInstance<PrivateSession["stopSpeakerStream"]>;
+
+  beforeEach(() => {
+    stop = vi.spyOn(PrivateSession.prototype, "stopSpeakerStream").mockResolvedValue();
+    setSetting(claimKey, leftBehind);
+  });
+  afterEach(() => {
+    stop.mockRestore();
+    vi.unstubAllEnvs();
+  });
+
+  function storedAdapter() {
+    return adapterFor({
+      listPrivateSpeakers: vi.fn().mockResolvedValue([inProtect(hall), inProtect(office)]),
+      playStoredAudio: vi.fn().mockResolvedValue(YES),
+    });
+  }
+
+  it.each(["PROTECT_TALKBACK_RTC", "PROTECT_TALKBACK_RTC_LOOPS"])(
+    "with %s on, has Protect release that speaker before any room is told to play",
+    async (flag) => {
+      vi.stubEnv(flag, "true");
+      const adapter = storedAdapter();
+
+      expect((await executeClaimedRun(adapter, bellRun())).status).toBe("SUCCESS");
+
+      expect(stop.mock.calls.map((c) => c[0])).toEqual([HALL]);
+      const firstPlay = Math.min(...vi.mocked(adapter.playStoredAudio).mock.invocationCallOrder);
+      expect(stop.mock.invocationCallOrder[0]).toBeLessThan(firstPlay);
+      expect(asked(adapter).sort()).toEqual([HALL, OFFICE]);
+      expect(getSetting(claimKey, null)).toBeNull();
+    },
+  );
+
+  it("still rings every room when Protect does not confirm the release, after a wait of a few seconds", async () => {
+    vi.stubEnv("PROTECT_TALKBACK_RTC", "true");
+    stop.mockRejectedValue(new Error("Protect unavailable"));
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const adapter = storedAdapter();
+      const began = Date.now();
+
+      const outcome = await throughTheRetryWait(() => executeClaimedRun(adapter, bellRun()), true);
+
+      expect(outcome.status).toBe("SUCCESS");
+      expect(asked(adapter).sort()).toEqual([HALL, OFFICE]);
+      // One attempt only: a repeated stop could silence whatever plays next.
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("release"), HALL, expect.any(Error));
+      expect(Date.now() - began).toBeLessThan(10_000);
+      expect(getSetting(claimKey, null)).toBeNull();
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("leaves the claim and the speaker alone with both switches off", async () => {
+    const adapter = storedAdapter();
+
+    expect((await executeClaimedRun(adapter, bellRun())).status).toBe("SUCCESS");
+
+    expect(stop).not.toHaveBeenCalled();
+    expect(asked(adapter).sort()).toEqual([HALL, OFFICE]);
+    expect(getSetting(claimKey, null)).toEqual(leftBehind);
   });
 });
 
